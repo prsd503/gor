@@ -231,6 +231,86 @@ test('Monitoring HTTP errors propagate to fail-closed guard', async () => {
     await assert.rejects(fetchUsage(),/Monitoring API 403/);
 });
 
+// The guard holds a visitor's request while this check runs, and the instance
+// is billed for the wait, so its cost must not grow through the month: each
+// metric is one aggregated call, not a page per thousand minutes.
+test('Monitoring asks each metric for one whole-window total', async () => {
+    const calls = [];
+    const fetchUsage = createMonitoringUsageFetcher({
+        projectId: 'test-project', now: () => new Date('2026-11-21T12:00:00.750Z'),
+        getAccessToken: async () => 'token', logger: silent,
+        fetchImpl: async url => {
+            calls.push(new URL(url).searchParams);
+            return { ok: true, json: async () => ({ timeSeries: [{ points: [{ value: { int64Value: '7' } }] }] }) };
+        }
+    });
+    const result = await fetchUsage();
+    assert.equal(calls.length, 5, 'one call per metric, no paging');
+    assert.deepEqual([result.reads, result.writes, result.deletes, result.invocations, result.egressBytes], [7, 7, 7, 7, 7]);
+    for (const params of calls) {
+        assert.equal(params.get('aggregation.perSeriesAligner'), 'ALIGN_SUM');
+        assert.equal(params.get('aggregation.crossSeriesReducer'), 'REDUCE_SUM', 'every series summed into one');
+        assert.equal(params.get('interval.endTime'), '2026-11-21T12:00:00.000Z', 'the end is trimmed to a whole second');
+    }
+    const forMetric = metric => calls.find(params => params.get('filter') === `metric.type="${metric}"`);
+    // Pacific day: 08:00Z to 12:00Z is a single 4-hour period.
+    assert.equal(forMetric(METRICS.reads).get('interval.startTime'), '2026-11-21T08:00:00.000Z');
+    assert.equal(forMetric(METRICS.reads).get('aggregation.alignmentPeriod'), '14400s');
+    // UTC month: 1 Nov 00:00Z to 21 Nov 12:00Z is a single 20.5-day period.
+    assert.equal(forMetric(METRICS.invocations).get('interval.startTime'), '2026-11-01T00:00:00.000Z');
+    assert.equal(forMetric(METRICS.invocations).get('aggregation.alignmentPeriod'), '1771200s');
+    assert.equal(forMetric(METRICS.egressBytes).get('aggregation.alignmentPeriod'), '1771200s');
+});
+
+test('a window shorter than Monitoring\'s 60 s minimum is widened backwards to 60 s', async () => {
+    const calls = [];
+    const fetchUsage = createMonitoringUsageFetcher({
+        now: () => new Date('2026-12-01T00:00:20Z'), getAccessToken: async () => 'token', logger: silent,
+        fetchImpl: async url => { calls.push(new URL(url).searchParams); return { ok: true, json: async () => ({}) }; }
+    });
+    const result = await fetchUsage();
+    assert.equal(result.invocations, 0, 'no series means no usage yet');
+    const month = calls.find(params => params.get('filter') === `metric.type="${METRICS.invocations}"`);
+    assert.equal(month.get('aggregation.alignmentPeriod'), '60s');
+    assert.equal(month.get('interval.startTime'), '2026-11-30T23:59:20.000Z');
+    assert.equal(month.get('interval.endTime'), '2026-12-01T00:00:20.000Z');
+});
+
+test('if Monitoring refuses the whole-window query, the per-minute query is used and remembered', async () => {
+    const calls = [];
+    const warnings = [];
+    const fetchUsage = createMonitoringUsageFetcher({
+        now: () => new Date('2026-11-21T12:00:00Z'), getAccessToken: async () => 'token',
+        logger: { log() {}, warn: message => warnings.push(message) },
+        fetchImpl: async url => {
+            const params = new URL(url).searchParams;
+            calls.push(params);
+            if (params.has('aggregation.crossSeriesReducer')) return { ok: false, status: 400 };
+            return { ok: true, json: async () => ({ timeSeries: [{ points: [{ value: { int64Value: '2' } }, { value: { int64Value: '3' } }] }] }) };
+        }
+    });
+    const first = await fetchUsage();
+    assert.equal(first.reads, 5, 'the per-minute points are summed');
+    assert.equal(first.invocations, 5);
+    assert.equal(calls.length, 10, 'per metric: one refused call, then the per-minute query');
+    assert.equal(warnings.length, 1, 'the switch is logged once, not once per metric');
+    const perMinute = calls.filter(params => !params.has('aggregation.crossSeriesReducer'));
+    assert.equal(perMinute.length, 5);
+    assert.ok(perMinute.every(params => params.get('aggregation.alignmentPeriod') === '60s'));
+
+    calls.length = 0;
+    await fetchUsage();
+    assert.equal(calls.length, 5, 'later checks skip the refused query');
+    assert.ok(calls.every(params => !params.has('aggregation.crossSeriesReducer')));
+});
+
+test('a refused per-minute fallback still reaches the fail-closed guard', async () => {
+    const fetchUsage = createMonitoringUsageFetcher({
+        getAccessToken: async () => 'token', logger: silent, fetchImpl: async () => ({ ok: false, status: 400 })
+    });
+    await assert.rejects(fetchUsage(), /Monitoring API 400/);
+});
+
 test('static allowlist blocks source, credentials, encoded bypasses and traversal', () => {
     for(const value of ['/server/index.js','/%73erver/index.js','/.env','/serviceAccountKey.json','/assets/../server/index.js','/assets/%2e%2e/server/index.js','/package.json','/firebase.json']) assert.equal(isPublicPath(value),false,value);
     for(const value of ['/','/admin','/index.html','/api-env.js','/assets/flowers/rose.png']) assert.equal(isPublicPath(value),true,value);

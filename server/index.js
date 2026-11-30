@@ -912,12 +912,18 @@ app.get('/api/config', async (req, res) => {
     } catch (err) { res.status(500).json({ error: 'Internal server error' }); }
 });
 
+/* Ads change rarely and every page open asks for them, so the visitor's own
+ * browser may reuse an answer for five minutes instead of calling the API (a
+ * billed request) again. "private" keeps shared caches out, since each response
+ * carries a CORS header naming one site. Errors and 404s are never cached. */
+const ADS_CACHE_CONTROL = 'private, max-age=300';
+
 app.get('/api/ads/global', async (req, res) => {
     try {
         const snap = await db.collection('ads').doc('global').get();
         const data = snap.exists ? snap.data() : {};
         const items = data.items || data.ads || [];
-        res.json(Array.isArray(items) ? items : []);
+        res.set('Cache-Control', ADS_CACHE_CONTROL).json(Array.isArray(items) ? items : []);
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -940,7 +946,7 @@ app.get('/api/ads/local/:deviceId', async (req, res) => {
     try {
         const requestedId = req.params.deviceId.trim().toLowerCase();
         const matchedDoc = await findAdsDocument(requestedId);
-        if (!matchedDoc) return res.status(200).json([]);
+        if (!matchedDoc) return res.set('Cache-Control', ADS_CACHE_CONTROL).status(200).json([]);
         const data = matchedDoc.data();
         let items = [];
         if (data.items) {
@@ -950,7 +956,7 @@ app.get('/api/ads/local/:deviceId', async (req, res) => {
                 .filter(([, val]) => val && typeof val === 'object' && (val.greetingId || val.imageUrl))
                 .map(([key, val]) => ({ id: key, ...val }));
         }
-        res.status(200).json(items);
+        res.set('Cache-Control', ADS_CACHE_CONTROL).status(200).json(items);
     } catch (err) { console.error(err); res.status(500).json({ error: 'Internal server error' }); }
 });
 
@@ -976,7 +982,7 @@ app.get('/api/ads/greeting/:id', async (req, res) => {
             }
         }
         if (!foundItem) return res.status(404).json({ error: `Greeting with ID '${targetId}' not found.` });
-        res.json({ ...foundItem, societyId: foundDocId });
+        res.set('Cache-Control', ADS_CACHE_CONTROL).json({ ...foundItem, societyId: foundDocId });
     } catch (err) { console.error('Greeting fetch error:', err); res.status(500).json({ error: err.message }); }
 });
 

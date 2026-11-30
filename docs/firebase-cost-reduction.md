@@ -344,12 +344,17 @@ These can bill you while all five tracked meters look healthy:
   `[auth]` warnings, `[quota]` lines, `console.error` in most handlers). Log
   ingestion is billed beyond the free allotment; drop or sample the per-request
   `console.log` in production.
-- **Cloud Monitoring API** — the guard calls **5 time series every 60 s per
-  instance** (`server/lib/gcp-monitoring.js:58-72`, `QUOTA_REFRESH_MS=60000`).
-  Free today, but it is latency and a failure mode: stop mode *fails closed*
-  when Monitoring is unreachable (`docs/deployment.md:103`). Raise
-  `QUOTA_REFRESH_MS` to 5 min and/or persist the snapshot so instances share one
-  poll.
+- **Cloud Monitoring API** — a check is **5 calls, one per metric**, at most
+  once per `QUOTA_REFRESH_MS` (5 min) per instance, and the request that
+  triggers it waits for it. Each call asks for one total: a single alignment
+  period spanning the whole window (`ALIGN_SUM` + `REDUCE_SUM`), so Monitoring
+  answers with one point on the 1st of the month or the 30th
+  (`server/lib/gcp-monitoring.js`). The earlier per-minute query returned more
+  points every day and read them 1,000 per page in sequence, which is billed
+  CPU time. If Monitoring ever rejects the whole-window shape (HTTP 400), the
+  instance logs `[quota] Monitoring refused the whole-window total` once and
+  falls back to the per-minute query. Still a failure mode: stop mode *fails
+  closed* when Monitoring is unreachable (`docs/deployment.md:103`).
 - **Firestore index storage and egress** — every `societyName` / `society` field
   creates index entries. After §4 the legacy fields (and their indexes) can be
   dropped.
@@ -439,9 +444,9 @@ npm run quota:status -- https://api.owlwatcher.tech/api
 
 Every item above is implemented on the current branch, in the same Firebase
 Cloud Function deployment (no architecture change). Behaviour is unchanged:
-`npm test` is 383 tests: 381 pass, 1 skipped, 1 fails only because
-`firebase-functions` is not installed in this checkout
-(`tests/dependency-smoke.test.js`, an environment check, not a product test).
+`npm test` is 395 tests: 394 pass, 1 skipped, after `npm ci` in both the root
+and `server/` (without `server/node_modules`, `tests/dependency-smoke.test.js`
+fails; it is an environment check, not a product test).
 `npm run check` is clean. `tests/cost-reduction.test.js`
 pins the read/write budget of these changes so a future edit cannot quietly
 reintroduce the scans.
@@ -509,9 +514,26 @@ to the public `GET /api/societies` (it is a separate collection).
 | --- | --- | --- |
 | `READ_CACHE_TTL_MS` | `60000` | Writes invalidate the collection, so this is a cache of unchanged data. `0` disables it (tests use that). |
 | `LEGACY_QUERY_CACHE_MS` (constant) | `300000` | The name-field fallback queries of an un-migrated society are pure fallbacks, so they are cached for five minutes; running the migration makes them unnecessary entirely. |
-| `QUOTA_REFRESH_MS` | `300000` | Monitoring series per instance: 5 calls / 5 min instead of / 1 min. |
+| `QUOTA_REFRESH_MS` | `300000` | At most one check per instance per 5 min instead of per 1 min; each check is 5 single-point Monitoring calls. |
 | Function `timeoutSeconds` | `30` | Was 60. |
-| CORS `maxAge` | `86400` | Browsers cache the preflight for a day. |
+| CORS `maxAge` | `86400` | Browsers cache each preflight up to this long (Chrome caps it at 2 h). Public reads no longer need one at all (below). |
+| Ads `Cache-Control` | `private, max-age=300` | Constant `ADS_CACHE_CONTROL` in `server/index.js`. |
+
+### Follow-up: less billed CPU time per request
+
+The bill is almost entirely `api` CPU time, which runs while any request is
+open, including the browser's CORS pre-checks. Three changes cut it:
+
+| Change | Effect | Where |
+| --- | --- | --- |
+| The quota guard asks Monitoring for one whole-window total per metric (see §13). | A check is 5 short single-point calls all month, instead of per-minute data that grew daily and was paged in sequence while a visitor waited. | `server/lib/gcp-monitoring.js` |
+| The shared fetch wrapper drops the headers that only forced a pre-check: `ngrok-skip-browser-warning` unless the API base is an ngrok tunnel, an empty `X-Firebase-AppCheck`, and `Content-Type` on GET/HEAD. | A public read (home page, ads, notices, version check) is one request instead of OPTIONS + GET. `Authorization`, a real App Check token and the `Content-Type` of writes are kept, so signed-in calls and writes still pre-check (cached per `maxAge`). | `api-config.js` (all pages) |
+| Successful ads responses (`/api/ads/global`, `/api/ads/local/:id`, `/api/ads/greeting/:id`) carry `private, max-age=300`; 404s and errors do not. | Repeat page opens within 5 min reuse the browser's copy. An ad edit can take up to 5 min to show in a browser that already loaded the ads, on top of the server's 60 s read cache. | `server/index.js` |
+
+Tests: `tests/quota.test.js` (query shape, 60 s minimum, 400 fallback),
+`tests/api-config.test.js` and `tests/home-society-search.test.js` (the real
+home page's reads leave with no pre-check headers), and
+`tests/cost-reduction.test.js` (ads cache headers).
 
 ### Verifying after deploy
 

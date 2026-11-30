@@ -251,6 +251,32 @@ test('a missing notice is still a 404 and costs a bounded number of reads', asyn
     assert.ok(api.reads() - before <= 5, `missing-notice lookup read ${api.reads() - before} documents`);
 });
 
+test('ads may be reused by the visitor\'s browser for five minutes, but a missing greeting is not', async (t) => {
+    const api = await startApi(t);
+    // Through the app's own data layer: the test's store handle keeps a separate copy.
+    const appDb = api.app.dataLayer.db;
+    await appDb.collection('ads').doc('global').set({ items: [{ imageUrl: 'https://img.test/global.jpg' }] });
+    await appDb.collection('ads').doc('aangan').set({ promo: { greetingId: 'diwali-2026', imageUrl: 'https://img.test/local.jpg' } });
+
+    const cached = [
+        ['/api/ads/global', body => body.length === 1],
+        ['/api/ads/local/aangan', body => body[0].id === 'promo'],
+        ['/api/ads/local/nobody', body => body.length === 0],
+        ['/api/ads/greeting/diwali-2026', body => body.societyId === 'aangan']
+    ];
+    for (const [pathname, expected] of cached) {
+        const res = await fetch(api.base + pathname);
+        assert.equal(res.status, 200, pathname);
+        assert.ok(expected(await res.json()), `${pathname} answers with the ad data`);
+        // private: only the visitor's own browser keeps it, never a shared cache.
+        assert.equal(res.headers.get('cache-control'), 'private, max-age=300', pathname);
+    }
+
+    const missing = await fetch(api.base + '/api/ads/greeting/no-such-greeting');
+    assert.equal(missing.status, 404);
+    assert.doesNotMatch(missing.headers.get('cache-control') || '', /max-age/, 'a 404 is asked again next time');
+});
+
 test('the expiry deadline on a public calendar does not forbid caching', async (t) => {
     const api = await startApi(t);
     const res = await fetch(`${api.base}/api/bookings?society=Aangan`);
