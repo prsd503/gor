@@ -152,6 +152,22 @@
             submitBtn.style.display = inputs.length && typed ? 'inline-block' : 'none';
         }
 
+        // The society screen (index.html) saves the society's id next to its
+        // name. When this page is opened for that same society, it asks for it
+        // by id: the API then reads that one document instead of first matching
+        // the name. A session saved by an older home page holds the name in
+        // both keys, which still works.
+        function savedSocietyIdFor(name) {
+            try {
+                const savedName = localStorage.getItem('savedSocietyName');
+                const savedId = localStorage.getItem('savedSocietyId');
+                const same = value => String(value || '').trim().toLowerCase();
+                return savedId && savedName && same(savedName) === same(name) ? savedId : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
         const modal = document.getElementById("resultModal");
         function showModal(msg) {
             document.getElementById("modalMessage").innerHTML = msg;
@@ -162,6 +178,9 @@
         document.addEventListener('DOMContentLoaded', async () => {
             const urlParams = new URLSearchParams(window.location.search);
             const societyName = urlParams.get('societyId') || urlParams.get('society') || localStorage.getItem('selectedSociety') || 'Aangan';
+            // What requests name the society by. The name above is still what
+            // the page shows and what the WhatsApp messages say.
+            const societyKey = savedSocietyIdFor(societyName) || societyName;
 
             let deviceId = "";
             try {
@@ -178,11 +197,13 @@
             }
 
             let currentSocietyData = null;
+            // Once the society has loaded, its id names it in every request.
+            const societyForRequests = () => (currentSocietyData && currentSocietyData.id) || societyKey;
 
             // The society administrator's WhatsApp number lives on the admin's
             // record in Firestore `admins`; the API returns only that number.
             // The link keeps working with the built-in number until (or unless)
-            // the lookup answers. `societyId` may be a display name or an id,
+            // the lookup answers. `societyKey` may be a display name or an id,
             // and both are accepted by the endpoint.
             let adminPhone = '';
 
@@ -209,7 +230,7 @@
                 if (!link) return;
                 link.dataset.societyPhone = 'pending';
                 try {
-                    const res = await fetch(`${API_BASE_URL}/societies/${encodeURIComponent(societyName)}/admin-contact`, { headers: { ...NG_HEADERS } });
+                    const res = await fetch(`${API_BASE_URL}/societies/${encodeURIComponent(societyKey)}/admin-contact`, { headers: { ...NG_HEADERS } });
                     if (!res.ok) throw new Error(`admin-contact ${res.status}`);
                     const data = await res.json().catch(() => ({}));
                     const digits = String((data && data.phone) || '').replace(/\D/g, '');
@@ -229,17 +250,16 @@
             const adminContactReady = loadAdminContact();
 
             try {
-                const headers = await getAuthHeaders();
-                const response = await fetch(`${API_BASE_URL}/societies`, { headers });
-                const societies = await response.json();
-                if (Array.isArray(societies)) {
-                    currentSocietyData = societies.find(s => 
-                        (s.id && s.id.toLowerCase() === societyName.toLowerCase()) || 
-                        (s.name && s.name.toLowerCase() === societyName.toLowerCase())
-                    );
-                }
-                
-                if (!response.ok || !currentSocietyData) throw new Error('Society data unavailable');
+                // This one society, not the list of all of them: the API reads
+                // only its document (the list cost a read of every society).
+                // The answer is public, so no sign-in token is needed, and the
+                // browser may reuse it for a minute (the page reloads after a
+                // successful entry).
+                const response = await fetch(`${API_BASE_URL}/societies/verify?name=${encodeURIComponent(societyKey)}`, { headers: { ...NG_HEADERS } });
+                const society = response.ok ? await response.json().catch(() => null) : null;
+                if (society && typeof society === 'object' && !Array.isArray(society)) currentSocietyData = society;
+
+                if (!currentSocietyData) throw new Error('Society data unavailable');
                 const flats = Array.isArray(currentSocietyData.flatList) ? currentSocietyData.flatList.filter(flat => typeof flat === 'string' && flat.trim()) : [];
                 const flatSelect = document.getElementById('flatSelect');
                 const flatInput = document.getElementById('flatInput');
@@ -298,7 +318,7 @@
                     const loadFlat = async () => {
                     try {
                         const headers = await getAuthHeaders();
-                        const lookup = new URLSearchParams({ society: societyName, flatNumber: selectedFlat, deviceId });
+                        const lookup = new URLSearchParams({ society: societyForRequests(), flatNumber: selectedFlat, deviceId });
                         const res = await fetch(`${API_BASE_URL}/vehicles?${lookup.toString()}`, { headers });
                         if (!res.ok) throw new Error('Could not load flat vehicle records.');
                         const allVehiclesResponse = await res.json();
@@ -477,7 +497,7 @@
                     try {
                         const headers = await getAuthHeaders();
                         const duplicateLookups = await Promise.all(vehiclesToSubmit.map(async vehicle => {
-                            const lookup = new URLSearchParams({ society: societyName, vehicleNumber: vehicle.vehicleNumber });
+                            const lookup = new URLSearchParams({ society: societyForRequests(), vehicleNumber: vehicle.vehicleNumber });
                             const response = await fetch(`${API_BASE_URL}/vehicles?${lookup.toString()}`, { headers });
                             if (!response.ok) throw new Error('Could not check vehicle duplicates.');
                             const matches = await response.json();
@@ -499,6 +519,10 @@
                             method: 'POST',
                             headers,
                             body: JSON.stringify({
+                                // The API uses societyId when it is sent. The
+                                // vehicle record stores the society's own id and
+                                // name either way.
+                                societyId: societyForRequests(),
                                 societyName,
                                 flatNumber,
                                 residentType,

@@ -445,7 +445,7 @@ npm run quota:status -- https://api.owlwatcher.tech/api
 
 Every item above is implemented on the current branch, in the same Firebase
 Cloud Function deployment (no architecture change). Behaviour is unchanged:
-`npm test` is 451 tests: 450 pass, 1 skipped, after `npm ci` in both the root
+`npm test` is 459 tests: 458 pass, 1 skipped, after `npm ci` in both the root
 and `server/` (without `server/node_modules`, `tests/dependency-smoke.test.js`
 fails; it is an environment check, not a product test).
 `npm run check` is clean. `tests/cost-reduction.test.js`
@@ -628,6 +628,7 @@ was repeated once the one-minute cache ran out.
 | Ads: same lookup order as before, but the case-insensitive step uses an index of ad document ids (kept an hour; an unknown id rebuilds it at most every 10 minutes), the matched document is read by id, and the society's other names are tried too. | `server/index.js` (`findAdsDocument`) |
 | "This society has no notice under an older name" is remembered for an hour, or until the API writes a notice. The notice document itself keeps the one-minute cache, so a new notice shows within a minute everywhere. | `server/index.js` (`readSocietyDocument`) |
 | `configs/owlwatcher` is kept 10 minutes, `ads/global` 5 and `app_config/appVersion` 10 (they change rarely; the browser already keeps the last two that long). | `server/index.js` |
+| The Add vehicle page asks for its one society (`/societies/verify`, by the id the society screen saved) instead of the list of every society, and names the society by that id in its later requests. | `entry.html` |
 
 Measured on the real API with the production 60 s cache. The data is 10
 societies; 5 ads documents, 4 of them under a display name as in production;
@@ -649,6 +650,11 @@ five minutes. Most of the saving is on the server, so it also applies to
 copies of the old page until they are updated. The page change saves a few
 reads more, and the facility calendar gets the id too.
 
+The Add vehicle page (`entry.html`), measured the same way with 10 societies:
+opening it cost 13 reads, 10 of them for the list of every society. It now
+costs 3: the society, its admin's record (for the contact button) and its
+settings. Opened again within the minute it costs nothing, as before.
+
 What waits longer than before: a brand-new ads document added outside the API
 can take up to 10 minutes to appear, and a team phone change up to 10 minutes
 on a second server. A notice or guard change through the portals shows at once
@@ -658,7 +664,14 @@ Tests: `tests/home-page-reads.test.js` (the page's requests in a DOM, and the
 read budgets above against the real API, including edits by hand in the
 console), `tests/society-lookup-cache.test.js` (the name index on a fake
 clock, and read sharing), `tests/home-society-search.test.js` (updated to the
-id).
+id), `tests/entry-society-lookup.test.js` (the Add vehicle page: its requests,
+its read budget, and a registration end to end against the real API).
+
+Still open on the Add vehicle page: choosing a flat asks for the vehicles of
+that flat number in **every** society (`flatLower == x`, filtered afterwards),
+so a flat number many societies share, such as A-101, reads all of their
+vehicles. Narrowing that query to the society would make it one read per
+vehicle of that flat.
 
 ### Verifying after deploy
 

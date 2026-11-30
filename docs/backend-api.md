@@ -227,7 +227,8 @@ GET /api/vehicles?societyId=<id>&vehicleNumber=<plate>
   the name stays in `savedSocietyName`) and names the society by it in every
   later request, so each one reads that one document. `facility.html` reads the
   same key, and the notice link carries the id. `entry.html` shows its
-  `societyId` parameter as the society's name, so that link still gets the name.
+  `societyId` parameter as the society's name, so that link still gets the name;
+  the page then finds the id in the saved session (see below).
 - Every route still accepts a display name or alias: older copies of the page
   (the Android app until it is rebuilt, a session saved by the old page) and
   `entry.html` send names. A name no longer costs a read of every society on
@@ -260,8 +261,27 @@ with a second server running, that one catches up within the times above.
 ## Resident vehicle entry (entry.html)
 
 ```
-POST /api/vehicles        { societyName, flatNumber, residentType, mobileNumber, deviceId, vehicles }
+GET  /api/societies/verify?name=<id or name>       the society's flats and vehicle limits
+GET  /api/societies/<id or name>/admin-contact     the admin's WhatsApp number
+GET  /api/vehicles?society=<id>&flatNumber=…&deviceId=…
+GET  /api/vehicles?society=<id>&vehicleNumber=…    duplicate check, one per plate
+POST /api/vehicles        { societyId, societyName, flatNumber, residentType, mobileNumber, deviceId, vehicles }
 ```
+
+The page needs one society: its flat list and its vehicle limits. It used to
+ask for `GET /api/societies`, the list of every society (a read of each one),
+and pick its own out of it. It now asks `/societies/verify` for that one
+society: by the id the society screen saved (`savedSocietyId`, used only when
+`savedSocietyName` is the society the page shows), else by the name in its
+`?societyId=` link. By id that is one document read; the answer is public, so
+no sign-in token is fetched for it, and the browser may reuse it for a minute
+(the page reloads after a successful entry). Every later request names the
+society by the id in that answer. The page still shows the name, and the
+WhatsApp messages still say it. The vehicle record stores the society's own id
+and name whichever one the request used.
+
+`GET /api/societies` is no longer used by the website. It stays for older
+copies of the page, such as one inside the Android app until it is rebuilt.
 
 This is a public write: the resident page does not require a bearer token. When
 the host page does have a Firebase session it installs `window.OWL_GET_ID_TOKEN`
