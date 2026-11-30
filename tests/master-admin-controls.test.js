@@ -395,13 +395,19 @@ test('invalid CSV leaves the existing flat editor unchanged and reports the prob
 });
 
 
-test('switching society loads its own flat list and a failed load cannot overwrite it', async t => {
+test('switching society clears the closed flat list editor, opening it loads the new list, and a failed load cannot overwrite it', async t => {
     const { window, doc, calls } = loadAdmin(t);
     await window.OwAdminFlats.loadFlatNumbers();
     assert.match(doc.getElementById('flatsInput').value, /A1-103/);
     doc.getElementById('masterSocietyInput').value = 'Bloom';
     doc.getElementById('masterSaveSocietyBtn').click();
     await new Promise(resolve => setTimeout(resolve, 100));
+    // The bulk card is closed: nothing is fetched for Bloom yet, and Aangan's
+    // list is cleared so it can never be saved over Bloom's.
+    assert.equal(doc.getElementById('flatsInput').value, '');
+    assert.equal(doc.getElementById('saveFlatsBtn').disabled, true);
+    assert.equal(calls.some(call => call.pathname.endsWith('/societies/Bloom')), false);
+    await window.OwAdminSections.openSection('bulk');
     assert.equal(doc.getElementById('flatsInput').value, 'B-101');
     assert.equal(doc.getElementById('saveFlatsBtn').disabled, false);
     window.__flatLoadReject = true;

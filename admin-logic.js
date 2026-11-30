@@ -107,6 +107,91 @@ async function updateContactUsWhatsAppLink() {
     }
 }
 
+// --- Cards open on demand ---------------------------------------------------
+// Every card on this page starts closed, and a card's data is fetched only when
+// the admin opens it. Signing in therefore costs nothing beyond the membership
+// check, and a card nobody opens costs no Firestore reads at all. A card loads
+// once per society: closing and reopening it reuses what is already on screen.
+const pageSections = new Map();   // card name -> { load, reset }
+const sectionLoads = new Map();   // card name -> { society, promise }, loaded or loading
+
+function registerSection(name, handlers) {
+    pageSections.set(name, handlers);
+}
+
+function sectionParts(name) {
+    const card = document.querySelector(`[data-section="${name}"]`);
+    const toggle = card ? card.querySelector('.section-toggle') : null;
+    const body = toggle ? document.getElementById(toggle.getAttribute('aria-controls')) : null;
+    return { toggle, body };
+}
+
+function isSectionOpen(name) {
+    const { toggle } = sectionParts(name);
+    return Boolean(toggle) && toggle.getAttribute('aria-expanded') === 'true';
+}
+
+// Resolves to true once the card holds the current society's data. A card with
+// nothing to load is always ready; a failed load is forgotten so that opening
+// the card again retries it.
+function loadSection(name) {
+    const section = pageSections.get(name);
+    if (!section || !section.load) return Promise.resolve(true);
+    const society = assignedSociety;
+    if (!society) return Promise.resolve(false);
+    const current = sectionLoads.get(name);
+    if (current && current.society === society) return current.promise;
+    const entry = { society };
+    entry.promise = (async () => {
+        let loaded = false;
+        try {
+            loaded = (await section.load()) !== false;
+        } catch (err) {
+            console.error(`Could not load the ${name} card:`, err);
+        }
+        if (!loaded && sectionLoads.get(name) === entry) sectionLoads.delete(name);
+        return loaded;
+    })();
+    sectionLoads.set(name, entry);
+    return entry.promise;
+}
+
+function setSectionOpen(name, open) {
+    const { toggle, body } = sectionParts(name);
+    if (!toggle || !body) return Promise.resolve(false);
+    toggle.setAttribute('aria-expanded', String(open));
+    body.hidden = !open;
+    return open ? loadSection(name) : Promise.resolve(true);
+}
+
+function openSection(name) {
+    return setSectionOpen(name, true);
+}
+
+function closeAllSections() {
+    document.querySelectorAll('[data-section]').forEach(card => setSectionOpen(card.dataset.section, false));
+}
+
+// The active society changed (a sign-in, or the master switched society), so
+// whatever the cards hold belongs to the previous one. Open cards reload now;
+// closed cards are cleared and load when they are next opened.
+function societyChanged() {
+    sectionLoads.clear();
+    pageSections.forEach((section, name) => {
+        if (section.reset) section.reset();
+        if (isSectionOpen(name)) loadSection(name);
+    });
+}
+
+document.querySelectorAll('[data-section] .section-toggle').forEach(toggle => {
+    toggle.addEventListener('click', () => {
+        const name = toggle.closest('[data-section]').dataset.section;
+        setSectionOpen(name, !isSectionOpen(name));
+    });
+});
+
+window.OwAdminSections = { openSection, isSectionOpen, loadSection, societyChanged, closeAllSections };
+
 window.addEventListener("DOMContentLoaded", async () => {
     await updateContactUsWhatsAppLink();
 
@@ -125,6 +210,7 @@ window.addEventListener("DOMContentLoaded", async () => {
         const maintenanceSection = document.getElementById("masterMaintenanceSection");
         if (maintenanceSection) maintenanceSection.style.display = "none";
         window.OwRequestContext?.clear();
+        closeAllSections();
     });
 
     // --- Master maintenance jobs -------------------------------------------
@@ -160,7 +246,11 @@ window.addEventListener("DOMContentLoaded", async () => {
         const button = e.currentTarget;
         const societyName = (document.getElementById("adminSocietyQuery")?.value || "").trim();
         if (!societyName) {
-            if (maintenanceStatus) maintenanceStatus.textContent = "Type the society name in the field above first, then press the button.";
+            // The field lives in the Society spin counts card, which may be
+            // closed; opening it reads nothing.
+            openSection("spins");
+            document.getElementById("adminSocietyQuery")?.focus();
+            if (maintenanceStatus) maintenanceStatus.textContent = "Type the society name in Society spin counts → Society name first, then press the button again.";
             return;
         }
         button.disabled = true;
@@ -454,13 +544,18 @@ function digitsOnly(value) {
 window.editVehicle = (docId) => {
     const record = registryCache.get(docId);
     if (!record) return window.showModal("That record is no longer loaded. Search again.");
+    // The form's card may still be closed, with its flat list not loaded yet.
+    const flatsReady = openSection('vehicleForm');
     document.getElementById('vNum').value = record.vehicleNumber || '';
     const flatField = document.getElementById('fNum');
-    flatField.value = record.flatNumber || '';
-    if (flatField.value && !societyFlats.includes(flatField.value)) {
-        // Keep a stored flat selectable so an edit never silently changes it.
-        renderFlatOptions([...societyFlats, flatField.value]);
-    }
+    const storedFlat = record.flatNumber || '';
+    flatField.value = storedFlat;
+    keepFlatSelectable(storedFlat);
+    // A flat list that arrives after this replaces the options; keep the
+    // stored flat in it.
+    flatsReady.then(() => {
+        if (flatField.value === storedFlat) keepFlatSelectable(storedFlat);
+    });
     document.getElementById('rType').value = record.residentType || '';
     document.getElementById('vType').value = record.vehicleType || '2-Wheeler';
     document.getElementById('mNum').value = digitsOnly(record.mobileNumber).slice(-10);
@@ -640,7 +735,9 @@ document.getElementById('saveBtn')?.addEventListener('click', async () => {
         document.getElementById('rType').value = "";
         document.getElementById('mNum').value = "";
         if (existing) renderVehicleResults([...registryCache.values()]);
-        loadSocietyFlats();
+        // Drop a stored flat that editing kept selectable. Saving a vehicle
+        // does not change the flat list, so it is not downloaded again.
+        if (registeredFlats) renderFlatOptions(registeredFlats);
     } catch (err) {
         const message = String(err.message || err);
         window.showModal(err.isAllowance ? message : "Failed to save vehicle: " + message);
@@ -760,24 +857,35 @@ function renderActiveBookings(bookings, facilityNames) {
     });
 }
 
-async function loadActiveBookings() {
-    if (!assignedSociety) return;
+// Resolves to true when the list was loaded. A caller that has just fetched the
+// facility names (the Book a facility card) passes them in, which saves a
+// second request for the same document.
+async function loadActiveBookings(knownFacilityNames) {
+    const society = assignedSociety;
+    if (!society) return false;
     const listContainer = document.getElementById('active-bookings-list');
-    if (!listContainer) return;
+    if (!listContainer) return false;
 
     listContainer.innerHTML = "<p class='small' style='color: var(--ow-muted);'>Loading bookings...</p>";
 
     try {
         const [fRes, bRes] = await Promise.all([
-            authenticatedFetch(`${API_BASE_URL}/facilities/${encodeURIComponent(assignedSociety)}`),
-            authenticatedFetch(`${API_BASE_URL}/bookings?society=${encodeURIComponent(assignedSociety)}`)
+            knownFacilityNames ? null : authenticatedFetch(`${API_BASE_URL}/facilities/${encodeURIComponent(society)}`),
+            authenticatedFetch(`${API_BASE_URL}/bookings?society=${encodeURIComponent(society)}`)
         ]);
-        const facilityNames = fRes.ok ? await fRes.json() : {};
-        const bookings = bRes.ok ? await bRes.json() : [];
+        if (!bRes.ok) throw new Error(`Bookings could not be loaded (${bRes.status})`);
+        const facilityNames = knownFacilityNames || (fRes.ok ? await fRes.json() : {});
+        const bookings = await bRes.json();
+        // The master switched society meanwhile; the new society's load draws the list.
+        if (society !== assignedSociety) return true;
         renderActiveBookings(bookings, facilityNames || {});
+        return true;
     } catch (err) {
-        listContainer.innerHTML = "<p class='small' style='color: var(--ow-danger);'>Could not load bookings. Please refresh.</p>";
+        if (society === assignedSociety) {
+            listContainer.innerHTML = "<p class='small' style='color: var(--ow-danger);'>Could not load bookings. Please refresh.</p>";
+        }
         console.error(err);
+        return false;
     }
 }
 
@@ -1024,6 +1132,10 @@ window.OwAdminAuth = { lookupStaffRole, isPlausibleEmail, NOT_ADMIN_MESSAGE, GUA
 
 // Use the society list as a combobox when configured; otherwise accept text.
 let societyFlats = [];
+// The society's own list as last loaded (null until it is), so a stored flat
+// that an edit kept selectable can be dropped again without a new request.
+let registeredFlats = null;
+const DEFAULT_FLAT_HINT = "Choose from this society's registered flat numbers.";
 
 function renderFlatOptions(flats) {
     societyFlats = Array.isArray(flats) ? flats.filter(Boolean) : [];
@@ -1043,16 +1155,39 @@ function renderFlatOptions(flats) {
     }
 }
 
+// Keep a stored flat selectable so an edit never silently changes it.
+function keepFlatSelectable(flat) {
+    if (flat && !societyFlats.includes(flat)) renderFlatOptions([...societyFlats, flat]);
+}
+
+// The active society changed: forget the old list. The Add / edit vehicle card
+// loads the new society's list when it is opened.
+function resetFlatOptions() {
+    societyFlats = [];
+    registeredFlats = null;
+    const list = document.getElementById('flatNumberOptions');
+    if (list) list.innerHTML = '';
+    document.getElementById('fNum')?.setAttribute('list', 'flatNumberOptions');
+    const hint = document.getElementById('fNumHint');
+    if (hint) hint.textContent = DEFAULT_FLAT_HINT;
+}
+
+// Resolves to true when the list was loaded.
 async function loadSocietyFlats() {
     const society = assignedSociety;
-    if (!society) return;
+    if (!society) return false;
     try {
         const res = await authenticatedFetch(`${API_BASE_URL}/societies/${encodeURIComponent(society)}/flats`);
         if (!res.ok) throw new Error(`Flat list failed (${res.status})`);
         const data = await res.json();
-        if (society === assignedSociety) renderFlatOptions(data.flats);
+        if (society === assignedSociety) {
+            registeredFlats = Array.isArray(data.flats) ? data.flats.filter(Boolean) : [];
+            renderFlatOptions(registeredFlats);
+        }
+        return true;
     } catch (err) {
         console.error("Failed to load society flat numbers:", err);
+        return false;
     }
 }
 
@@ -1079,12 +1214,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const save = document.getElementById('saveTotalVehiclesBtn');
         if (total) { total.value = ''; total.disabled = true; }
         if (save) save.disabled = true;
-        if (!society) return;
+        if (!society) return false;
         try {
             const res = await authenticatedFetch(`${API_BASE_URL}/societies/${encodeURIComponent(society)}`);
             if (!res.ok) throw new Error('Could not load society limits.');
             const data = await res.json();
-            if (generation !== limitEditorGeneration || society !== assignedSociety) return;
+            if (generation !== limitEditorGeneration || society !== assignedSociety) return true;
             const max4 = document.getElementById('max4WheelerInput');
             const max2 = document.getElementById('max2WheelerInput');
             if (max4) max4.value = Number.isInteger(data.max4Wheeler) ? data.max4Wheeler : '';
@@ -1094,11 +1229,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if (hint) hint.textContent = 'Leave blank for no society-wide limit. Zero blocks new vehicles; existing vehicles can still be edited.';
             if (save) save.disabled = false;
             limitEditorSociety = society;
+            return true;
         } catch (err) {
-            if (generation !== limitEditorGeneration || society !== assignedSociety) return;
+            if (generation !== limitEditorGeneration || society !== assignedSociety) return false;
             console.error("Failed to load society limits:", err);
             const hint = document.getElementById('maxTotalVehiclesHint');
-            if (hint) hint.textContent = 'Could not load the society limit. Switch to this society again to retry.';
+            if (hint) hint.textContent = 'Could not load the society limit. Close and reopen this section to try again.';
+            return false;
         }
     }
     window.OwAdminFlats.loadSocietyLimits = loadSocietyLimits;
@@ -1158,25 +1295,27 @@ document.addEventListener('DOMContentLoaded', () => {
         const file = document.getElementById('flatCsvFile');
         const save = document.getElementById('saveFlatsBtn');
         const status = document.getElementById('flatCsvStatus');
-        if (!textarea || !file || !save) return;
+        if (!textarea || !file || !save) return false;
         textarea.value = '';
         textarea.disabled = file.disabled = save.disabled = true;
-        if (!society) return;
+        if (!society) return false;
         if (status) status.textContent = 'Loading flat numbers for ' + society + '…';
         try {
             const res = await authenticatedFetch(`${API_BASE_URL}/societies/${encodeURIComponent(society)}`);
             if (!res.ok) throw new Error('Could not load the flat list.');
             const data = await res.json();
             if (!Array.isArray(data.flatList)) throw new Error('Invalid flat list response.');
-            if (generation !== flatEditorGeneration || society !== assignedSociety) return;
+            if (generation !== flatEditorGeneration || society !== assignedSociety) return true;
             textarea.value = formatFlatList(data.flatList);
             textarea.disabled = file.disabled = save.disabled = false;
             flatEditorSociety = society;
             if (status) status.textContent = 'CSV replaces the editor contents. Review and save to apply.';
+            return true;
         } catch (err) {
-            if (generation !== flatEditorGeneration || society !== assignedSociety) return;
+            if (generation !== flatEditorGeneration || society !== assignedSociety) return false;
             console.error("Failed to load flat numbers:", err);
-            if (status) status.textContent = 'Could not load flat numbers. Switch to this society again to retry.';
+            if (status) status.textContent = 'Could not load flat numbers. Close and reopen this section to try again.';
+            return false;
         }
     }
     window.OwAdminFlats.loadFlatNumbers = loadFlatNumbers;
@@ -1216,6 +1355,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if (society === assignedSociety && flatEditorSociety === society) {
                 document.getElementById('flatsInput').value = formatFlatList(flatList);
+                registeredFlats = flatList;
                 renderFlatOptions(flatList);
             }
             window.showModal(`Flat numbers updated for ${escapeHtml(society)}.`);
@@ -1248,20 +1388,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 isMaster: isMasterAdminUser
             });
             window.showModal(`Active society switched to: ${assignedSociety}`);
-            
-            if (typeof loadNoticeData === 'function') loadNoticeData();
-            if (typeof loadFacilitiesDropdown === 'function') loadFacilitiesDropdown();
-            if (typeof loadActiveBookings === 'function') loadActiveBookings();
-            if (typeof loadSocietyLimits === 'function') loadSocietyLimits();
-            if (typeof loadSocietyFlats === 'function') loadSocietyFlats();
-            loadFlatNumbers();
+
+            // Only the cards that are open reload now; the others load the new
+            // society's data when they are opened.
+            societyChanged();
 
             let resultsContainer = document.getElementById('master-society-data');
             if (!resultsContainer) {
                 resultsContainer = document.createElement('div');
                 resultsContainer.id = 'master-society-data';
                 resultsContainer.style.cssText = "margin-top: 15px; text-align: left; font-size: 0.9rem; background: #fff; padding: 10px; border-radius: 6px; border: 1px solid #d32f2f;";
-                document.getElementById('master-admin-panel').appendChild(resultsContainer);
+                (document.getElementById('masterControlsBody') || document.getElementById('master-admin-panel')).appendChild(resultsContainer);
             }
 
             resultsContainer.innerHTML = `<b>Linked Data for ${assignedSociety}:</b><br>Found admin profile(s) linked to this society.`;
@@ -1272,21 +1409,29 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    async function loadNoticeData() {
-        if (!assignedSociety) return;
-        
-        try {
-            const res = await authenticatedFetch(`${API_BASE_URL}/notices/${assignedSociety}`);
-            if (res.ok) {
-                const data = await res.json();
-                const todayMsg = data.todayMessage || "";
-                const tomorrowMsg = data.tomorrowMessage || "";
+    function setNoticeFields(todayMessage, tomorrowMessage) {
+        const today = document.getElementById('todayMsg');
+        const tomorrow = document.getElementById('tomorrowMsg');
+        if (today) today.value = todayMessage;
+        if (tomorrow) tomorrow.value = tomorrowMessage;
+    }
 
-                if (document.getElementById('todayMsg')) document.getElementById('todayMsg').value = todayMsg;
-                if (document.getElementById('tomorrowMsg')) document.getElementById('tomorrowMsg').value = tomorrowMsg;
-            }
+    // Resolves to true when the notices were loaded. A society that has never
+    // saved a notice answers 404, which just means both fields are empty.
+    async function loadNoticeData() {
+        const society = assignedSociety;
+        if (!society) return false;
+        try {
+            const res = await authenticatedFetch(`${API_BASE_URL}/notices/${society}`);
+            if (!res.ok && res.status !== 404) return false;
+            const data = res.ok ? await res.json() : {};
+            // The master switched society meanwhile; that society's load fills the fields.
+            if (society !== assignedSociety) return true;
+            setNoticeFields(data.todayMessage || "", data.tomorrowMessage || "");
+            return true;
         } catch (err) {
             console.error("Failed loading notice data:", err);
+            return false;
         }
     }
 
@@ -1323,6 +1468,62 @@ document.addEventListener('DOMContentLoaded', () => {
             </div>
         `;
     }
+
+    // The active society changed: clear the master's limit and flat-list editors
+    // and drop any load still running for the previous society. Saving stays
+    // blocked until the card has loaded the new society's values.
+    function resetBulkSection() {
+        limitEditorGeneration += 1;
+        flatEditorGeneration += 1;
+        limitEditorSociety = '';
+        flatEditorSociety = '';
+        ['max4WheelerInput', 'max2WheelerInput', 'maxTotalVehiclesInput', 'flatsInput'].forEach(id => {
+            const input = document.getElementById(id);
+            if (input) input.value = '';
+        });
+        ['maxTotalVehiclesInput', 'saveTotalVehiclesBtn', 'flatsInput', 'flatCsvFile', 'saveFlatsBtn'].forEach(id => {
+            const control = document.getElementById(id);
+            if (control) control.disabled = true;
+        });
+    }
+
+    // What each card fetches when it is opened (see "Cards open on demand").
+    // Cards that only hold forms or buttons (search, guards, danger zone and
+    // the master's controls, jobs and spin counts) fetch nothing until a
+    // button inside them is pressed.
+    registerSection('vehicleForm', { load: loadSocietyFlats, reset: resetFlatOptions });
+    registerSection('notices', { load: loadNoticeData, reset: () => setNoticeFields('', '') });
+    registerSection('facilityNames', {
+        load: async () => Boolean(await loadFacilitiesDropdown()),
+        reset: () => ['F1', 'F2', 'F3', 'F4', 'F5'].forEach(fId => {
+            const input = document.getElementById(`name_${fId}`);
+            if (input) input.value = '';
+        })
+    });
+    registerSection('booking', {
+        // One facility-names request serves both the picker and the list.
+        load: async () => {
+            const names = await loadFacilitiesDropdown();
+            const listed = await loadActiveBookings(names || undefined);
+            return Boolean(names) && listed;
+        },
+        reset: () => {
+            const select = document.getElementById('facilitySelect');
+            if (select) select.innerHTML = '';
+            const list = document.getElementById('active-bookings-list');
+            if (list) list.innerHTML = '';
+        }
+    });
+    registerSection('bulk', {
+        // Only the master's part of this card (vehicle limits and the flat list)
+        // has data; a society admin's card is just the CSV tools.
+        load: async () => {
+            if (!isMasterAdminUser) return true;
+            const [limits, flats] = await Promise.all([loadSocietyLimits(), loadFlatNumbers()]);
+            return limits && flats;
+        },
+        reset: resetBulkSection
+    });
 
     onAuthStateChanged(auth, async (user) => {
         if (user) {
@@ -1376,15 +1577,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (maintenanceSection) maintenanceSection.style.display = 'block';
                     }
                     
-                    if (assignedSociety) {
-                        loadNoticeData();
-                        loadFacilitiesDropdown();
-                        loadActiveBookings();
-                        loadSocietyFlats();
-                        if (isMasterAdminUser) { loadFlatNumbers(); loadSocietyLimits(); }
-                    } else {
-                        console.warn("Admin profile loaded, but no society assigned.");
-                    }
+                    // Nothing else is fetched at sign-in: every card loads its
+                    // own data when the admin opens it.
+                    societyChanged();
+                    if (!assignedSociety) console.warn("Admin profile loaded, but no society assigned.");
                 } else {
                     // Signed in, but this account holds no admin membership.
                     window.showModal(NOT_ADMIN_MESSAGE);
@@ -1397,6 +1593,7 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById('login-section').style.display = 'block';
             document.getElementById('search-section').style.display = 'none';
             document.getElementById('data-section').style.display = 'none';
+            closeAllSections();
         }
     });
 
@@ -1518,20 +1715,31 @@ document.addEventListener('DOMContentLoaded', () => {
         loadFacilitiesDropdown(); 
     }
 
+    // Fills the Facility names card and the Book a facility picker. Resolves to
+    // the names, or null when they could not be loaded.
     async function loadFacilitiesDropdown() {
-        if (!assignedSociety) return;
-        const res = await authenticatedFetch(`${API_BASE_URL}/facilities/${assignedSociety}`);
-        const data = res.ok ? await res.json() : {};
+        const society = assignedSociety;
+        if (!society) return null;
+        let res;
+        try {
+            res = await authenticatedFetch(`${API_BASE_URL}/facilities/${society}`);
+        } catch (err) {
+            console.error("Failed loading facility names:", err);
+            return null;
+        }
+        const data = res.ok ? ((await res.json().catch(() => null)) || {}) : {};
+        // The master switched society meanwhile; that society's load fills the card.
+        if (society !== assignedSociety) return res.ok ? data : null;
         const select = document.getElementById('facilitySelect');
-        
-        select.innerHTML = "";
+        if (select) {
+            select.innerHTML = ['F1', 'F2', 'F3', 'F4', 'F5'].map(fId =>
+                `<option value="${fId}">${fId}: ${escapeText(data[fId] || `Not Assigned (${fId})`)}</option>`).join('');
+        }
         ['F1', 'F2', 'F3', 'F4', 'F5'].forEach(fId => {
-            const displayName = data[fId] || `Not Assigned (${fId})`;
-            select.innerHTML += `<option value="${fId}">${fId}: ${displayName}</option>`;
-            
             const input = document.getElementById(`name_${fId}`);
             if (input) input.value = data[fId] || "";
         });
+        return res.ok ? data : null;
     }
 
     document.getElementById('bookFacilityBtn')?.addEventListener('click', async () => {

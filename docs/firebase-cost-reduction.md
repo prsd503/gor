@@ -484,7 +484,7 @@ register itself (40 documents), which is the data the page displays.
 | 7 | The update popup no longer polls every 60 s: the policy is kept in `localStorage` for 12 h, re-checked on start/focus/online, and `/api/app-version` is sent with `max-age=600, s-maxage=3600`. | `update-popup.js`, `server/index.js` |
 | 8 | CORS preflight cached 24 h (`maxAge: 86400`) — this was one wasted invocation per JSON/Auth request; function timeout 60 → 30 s; `QUOTA_REFRESH_MS` 60 → 300 s; `READ_CACHE_TTL_MS` 20 → 60 s; imports read the registry once for the whole file instead of once per 100 rows. | `server/index.js`, `server/firebase.js`, `.env` examples |
 | 9 | The maintenance job gains `pruneSpinHistory()` (attempts older than 7 days, day buckets older than 5 years), exposed as `POST /api/maintenance/prune-spin-history` and in the master portal. | `lib/maintenance.js`, `admin-logic.js` |
-| 10 | Per-flat counts in `GET /api/societies/:id/flats` and the society vehicle cap use aggregate `count()` (billed per 1,000 documents). | `server/index.js`, `lib/local-store.js` |
+| 10 | The society vehicle cap uses aggregate `count()` (billed per 1,000 documents). The per-flat counts in `GET /api/societies/:id/flats` first became counts too, and were later removed (see "Admin portal cards load on demand" below). | `server/index.js`, `lib/local-store.js` |
 
 ### The one-off migration (do this once per society)
 
@@ -536,6 +536,32 @@ Tests: `tests/quota.test.js` (query shape, 60 s minimum, 400 fallback),
 `tests/api-config.test.js` and `tests/home-society-search.test.js` (the real
 home page's reads leave with no pre-check headers), and
 `tests/cost-reduction.test.js` (ads cache headers).
+
+### Follow-up: admin portal cards load on demand
+
+Signing in to the admin portal used to fetch every card's data at once, whether
+or not the admin needed it: notices, facility names (twice), every booking of
+the society, the flat list, and for the master the society record (twice).
+Now every card starts closed and fetches its own data only when it is opened.
+
+| Change | Effect | Where |
+| --- | --- | --- |
+| Every card's title is a button; the card body starts hidden. A card loads the first time it is opened, once per society: closing and reopening it fetches nothing, and a load that failed is retried on the next open. | Signing in reads only the membership (needed to know the society). A card nobody opens costs nothing. | `admin.html`, `admin-logic.js` |
+| When the master switches society, only open cards reload; closed cards are cleared and load when opened. Signing out closes every card. | Switching society no longer refetches six things. Old data never sits in a closed card. | `admin-logic.js` |
+| "Book a facility" passes the facility names it fetched to the bookings list. Saving a vehicle no longer downloads the flat list again. | One request fewer per open; none per save. | `admin-logic.js` |
+| `GET /api/societies/:id/flats` returns only the list. It ran three count queries per flat on every call (at least 3 reads per flat, so about 600 for a 200-flat society). The counts also matched other societies' flats of the same name, and no page used them. | Measured in the test with 103 flats and no cache: 2 reads instead of 311. | `server/index.js` |
+
+Cards and what opening them fetches: **Add / edit vehicle** → the flat list;
+**Notice board** → the notices; **Facility names** → the facility names;
+**Book a facility** → the facility names and the bookings; **Bulk vehicle
+management** → for the master only, the society record (limits and flat
+list). Search, guards, the danger zone, and the master's controls, jobs and
+spin counts fetch nothing until a button inside them is pressed.
+
+Tests: `tests/admin-sections.test.js` (sign-in fetches only the membership,
+each card fetches only its own data once, retry after a failure, society
+switch, edit, save, sign-out) and `tests/master-admin-controls.test.js`
+(the flat list for 103 flats stays within 4 reads).
 
 ### Verifying after deploy
 
