@@ -20,6 +20,9 @@
     var DEFAULT_TIMEOUT_MS = 15000;
     var RETRY_STATUS = [502, 503, 504];
     var SAFE_BODY_TYPES = ['[object String]', '[object URLSearchParams]', '[object FormData]', '[object Blob]', '[object ArrayBuffer]'];
+    // ngrok's free-tier interstitial is HTML, not our API JSON. Its documented
+    // bypass header is sent only when the API base itself is an ngrok tunnel.
+    var NGROK_HOST = /(?:^|\.)(?:ngrok-free\.(?:dev|app)|ngrok\.(?:app|io|dev))$/;
 
     function trimSlashes(value) {
         return String(value || '').replace(/\/+$/, '');
@@ -205,9 +208,37 @@
         return false;
     }
 
+    function isNgrokBase(base) {
+        try { return NGROK_HOST.test(new URL(base).hostname); } catch (error) { return false; }
+    }
+
+    /* A cross-origin request with any header outside the CORS "simple" list
+     * makes the browser send an OPTIONS pre-check first, and the API is billed
+     * for that call like any other. Pages add three headers that usually carry
+     * nothing, so they are dropped here and a public read goes out as a single
+     * request:
+     *   - ngrok-skip-browser-warning: only an ngrok tunnel reads it, so it is
+     *     set for an ngrok base and removed for every other;
+     *   - an empty X-Firebase-AppCheck: the API treats it exactly like no
+     *     header (pages without the Firebase SDK always send it empty);
+     *   - Content-Type on GET/HEAD, which never carry a body.
+     * Real credentials (Authorization, a non-empty App Check token) and the
+     * Content-Type of a write are kept; those still need the pre-check.
+     * Returns null when there are no headers to send or change. */
+    function requestHeaders(source, method, ngrok) {
+        if (typeof global.Headers !== 'function' || (!source && !ngrok)) return null;
+        var headers = new global.Headers(source || undefined);
+        if (ngrok) headers.set('ngrok-skip-browser-warning', 'true');
+        else headers.delete('ngrok-skip-browser-warning');
+        if (!headers.get('X-Firebase-AppCheck')) headers.delete('X-Firebase-AppCheck');
+        if (method === 'GET' || method === 'HEAD') headers.delete('Content-Type');
+        return headers;
+    }
+
     function withTimeout(init) {
         var controller = typeof AbortController === 'function' ? new AbortController() : null;
-        if (!controller) return { init: init, cleanup: function () {} };
+        // Always a copy: headers are set on it below, never on the caller's object.
+        if (!controller) return { init: Object.assign({}, init || {}), cleanup: function () {} };
         var timer = setTimeout(function () { controller.abort(); }, DEFAULT_TIMEOUT_MS);
         var requestInit = Object.assign({}, init || {});
         requestInit.signal = controller.signal;
@@ -245,14 +276,8 @@
         function attempt() {
             var base = attempts[index];
             var timed = withTimeout(requestInit);
-            // ngrok's free-tier interstitial is HTML, not our API JSON. Set the
-            // documented bypass header only for our configured ngrok API base.
-            var host = new URL(base).hostname;
-            if (/(?:^|\.)(?:ngrok-free\.(?:dev|app)|ngrok\.(?:app|io|dev))$/.test(host) && typeof global.Headers === 'function') {
-                var headers = new global.Headers(requestInit.headers || (input && input.headers));
-                headers.set('ngrok-skip-browser-warning', 'true');
-                timed.init.headers = headers;
-            }
+            var headers = requestHeaders(requestInit.headers || (input && input.headers), method, isNgrokBase(base));
+            if (headers) timed.init.headers = headers;
             var target = urlFor(base, path);
             if (input && typeof input.clone === 'function') target = new global.Request(target, input.clone());
             return nativeFetch(target, timed.init).then(async function (response) {

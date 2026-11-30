@@ -270,11 +270,59 @@ test('explicit pre-handler drain safely retries a JSON POST', async () => {
 test('configured ngrok calls bypass HTML warning without losing auth or content headers', async () => {
     const base='https://owl-test.ngrok-free.dev/api';
     const {window,calls}=harness({config:{primary:base,local:''},fetchImpl:async()=>response(200)});
-    await window.fetch(base+'/ads/global',{headers:{Authorization:'Bearer private','Content-Type':'application/json'}});
+    await window.fetch(base+'/vehicles',{method:'POST',body:'{}',headers:{Authorization:'Bearer private','Content-Type':'application/json'}});
     const headers=calls[0].init.headers;
     assert.equal(headers.get('ngrok-skip-browser-warning'),'true');
     assert.equal(headers.get('Authorization'),'Bearer private');
     assert.equal(headers.get('Content-Type'),'application/json');
+});
+
+// A header outside the CORS "simple" list makes the browser send an OPTIONS
+// pre-check first: a second billed API call for the same read.
+const SIMPLE_HEADERS = ['accept', 'accept-language', 'content-language'];
+const preCheckHeaders = init => [...new Headers(init && init.headers).keys()].filter(name => !SIMPLE_HEADERS.includes(name));
+
+test('a public read drops the headers that would force a CORS pre-check', async () => {
+    const {window,calls}=harness({publishedConfig:true,fetchImpl:async()=>response(200)});
+    // Exactly what the resident pages pass today.
+    await window.fetch(DOMAIN+'/ads/global',{headers:{'Content-Type':'application/json','X-Firebase-AppCheck':'','ngrok-skip-browser-warning':'true',Accept:'application/json'}});
+    assert.deepEqual(preCheckHeaders(calls[0].init),[],'the read goes out as one simple request');
+    assert.equal(new Headers(calls[0].init.headers).get('Accept'),'application/json','safe headers are kept');
+    await window.fetch(DOMAIN+'/config',{method:'HEAD',headers:{'Content-Type':'application/json'}});
+    assert.deepEqual(preCheckHeaders(calls[1].init),[]);
+});
+
+test('credentials and the content type of a write are never dropped', async () => {
+    const {window,calls}=harness({publishedConfig:true,fetchImpl:async()=>response(200)});
+    await window.fetch(DOMAIN+'/vehicles',{headers:{Authorization:'Bearer staff','X-Firebase-AppCheck':'app-check-token','Content-Type':'application/json'}});
+    const read=new Headers(calls[0].init.headers);
+    assert.equal(read.get('Authorization'),'Bearer staff');
+    assert.equal(read.get('X-Firebase-AppCheck'),'app-check-token','a real App Check token is kept');
+    assert.equal(read.get('Content-Type'),null,'a GET has no body to describe');
+
+    await window.fetch(DOMAIN+'/vehicles',{method:'POST',body:'{}',headers:{'Content-Type':'application/json','ngrok-skip-browser-warning':'true'}});
+    const write=new Headers(calls[1].init.headers);
+    assert.equal(write.get('Content-Type'),'application/json','the server needs it to read the JSON body');
+    assert.equal(write.get('ngrok-skip-browser-warning'),null,'only an ngrok base needs the bypass header');
+});
+
+test('an ngrok base still gets its bypass header on a plain read', async () => {
+    const base='https://owl-test.ngrok-free.dev/api';
+    const {window,calls}=harness({config:{primary:base,local:''},fetchImpl:async()=>response(200)});
+    await window.fetch(base+'/ads/global',{headers:{'Content-Type':'application/json','X-Firebase-AppCheck':''}});
+    const headers=new Headers(calls[0].init.headers);
+    assert.equal(headers.get('ngrok-skip-browser-warning'),'true');
+    assert.equal(headers.get('Content-Type'),null);
+    assert.equal(headers.get('X-Firebase-AppCheck'),null);
+});
+
+test('cleaning headers never changes the object the page passed in', async () => {
+    const {window}=harness({publishedConfig:true,fetchImpl:async()=>response(200)});
+    const headers={'Content-Type':'application/json','ngrok-skip-browser-warning':'true'};
+    const init={headers};
+    await window.fetch(DOMAIN+'/ads/global',init);
+    assert.equal(init.headers,headers);
+    assert.deepEqual(Object.keys(headers),['Content-Type','ngrok-skip-browser-warning']);
 });
 
 test('non-API ngrok fetch is not rewritten and receives no injected headers', async () => {

@@ -58,6 +58,52 @@ test('connection failures and server errors are not presented as missing societi
     }
 });
 
+// What a resident's phone actually sends: the page's own headers pass through
+// api-config.js (loaded first on every page), which drops the ones that would
+// only make the browser send a billed CORS pre-check before each read.
+test('a resident\'s home-page reads reach the network as simple requests, with no pre-check', async (t) => {
+    const dom = new JSDOM(html, { url: 'https://prsd503.github.io/gor/index.html', runScripts: 'outside-only' });
+    const { window } = dom;
+    // Always close, even when an assertion fails: the page schedules its next
+    // notice refresh hours ahead, and that timer would keep the run alive.
+    t.after(() => window.close());
+    window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    window.HTMLCanvasElement.prototype.getContext = () => new Proxy({}, { get: (target, key) => target[key] || (() => {}), set: (target, key, value) => { target[key] = value; return true; } });
+    window.Headers = Headers;
+    const sent = [];
+    window.fetch = async (url, init = {}) => {
+        const parsed = new URL(url);
+        sent.push({ path: parsed.pathname, method: String(init.method || 'GET').toUpperCase(), headers: new Headers(init.headers) });
+        const json = body => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        if (parsed.pathname.endsWith('/societies/verify')) return json({ id: 'aangan', name: 'Aangan' });
+        if (parsed.pathname.includes('/notices/')) return json({ todayMessage: 'Water supply off 2-4 pm', date: '2026-11-29' });
+        if (parsed.pathname.endsWith('/active-guard')) return json({ activeGuardName: 'Ramesh' });
+        return json([]);
+    };
+    // Same order as the page's own <script> tags.
+    window.eval(fs.readFileSync(path.join(__dirname, '..', 'api-env.js'), 'utf8'));
+    window.eval(fs.readFileSync(path.join(__dirname, '..', 'api-config.js'), 'utf8'));
+    window.eval(script);
+
+    window.document.getElementById('societyInput').value = 'Aangan';
+    window.document.getElementById('verifyBtn').click();
+    const dashboard = ['/api/societies/Aangan/active-guard', '/api/ads/local/Aangan', '/api/notices/Aangan'];
+    for (let waited = 0; waited < 2000 && !dashboard.every(p => sent.some(call => call.path === p)); waited += 15) await delay();
+    window.document.getElementById('vehicleInput').value = 'GJ01AB1234';
+    window.document.getElementById('searchBtn').click();
+    for (let waited = 0; waited < 2000 && !sent.some(call => call.path === '/api/vehicles'); waited += 15) await delay();
+
+    const paths = sent.map(call => call.path);
+    for (const expected of ['/api/societies/verify', ...dashboard, '/api/vehicles']) {
+        assert.ok(paths.includes(expected), `${expected} was requested (sent: ${paths.join(', ')})`);
+    }
+    const simple = ['accept', 'accept-language', 'content-language'];
+    for (const call of sent) {
+        assert.equal(call.method, 'GET', `${call.path} is a read`);
+        assert.deepEqual([...call.headers.keys()].filter(name => !simple.includes(name)), [], `${call.path} would need a pre-check`);
+    }
+});
+
 test('empty input still asks for a name and verified societies enter the dashboard', async () => {
     const empty = setup({ status: 404 });
     await empty.submit('   ');
