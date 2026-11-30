@@ -24,7 +24,7 @@ test('Firebase entry preparation enables the full authenticated API and keeps sa
     assert.equal(configured.FIREBASE_READ_ONLY, '0', 'the global read-only gate is not enabled');
     assert.equal(configured.ENABLE_CRON, '0', 'maintenance needs a separate scheduled release');
     assert.equal(configured.QUOTA_SOURCE, 'monitoring');
-    assert.equal(configured.QUOTA_ACTION, 'stop');
+    assert.equal(configured.QUOTA_ACTION, 'off', 'the 80% guard is off unless server/.env turns it on');
     assert.equal(configured.QUOTA_THRESHOLD, '0.8');
     assert.equal(configured.SERVE_STATIC, '0');
     assert.equal(configured.MAX_INSTANCES, '2');
@@ -41,7 +41,7 @@ test('full API release refuses the old read-only profile and read-only runtime a
 test('unsafe Firebase configuration fails before app/Firebase initialization', () => {
     const invalid = {
         NODE_ENV: 'development', DATA_BACKEND: 'local', AUTH_MODE: 'local',
-        SERVE_STATIC: '1', QUOTA_SOURCE: 'local', QUOTA_ACTION: 'monitor',
+        SERVE_STATIC: '1', QUOTA_SOURCE: 'local', QUOTA_ACTION: 'pause',
         QUOTA_THRESHOLD: '0.9', APP_CHECK_MODE: 'off', MAX_INSTANCES: '3',
         CONCURRENCY: '21', FUNCTIONS_REGION: 'asia-south1',
         QUOTA_FALLBACK_URLS: 'https://unreviewed.example/api', TUNNEL_PREVIEW: '1',
@@ -59,6 +59,19 @@ test('unsafe Firebase configuration fails before app/Firebase initialization', (
         assert.throws(() => prepareFirebaseApi({ ...env(), ALLOWED_ORIGINS: value }));
     }
     assert.throws(() => prepareFirebaseApi({ ...env(), API_RUNTIME_SERVICE_ACCOUNT: '' }));
+});
+
+test('the 80% quota guard may be off, stop or monitor on the full API, and nothing else', () => {
+    for (const action of ['off', 'stop', 'monitor']) {
+        const configured = { ...env(), QUOTA_ACTION: action };
+        prepareFirebaseApi(configured);
+        assert.equal(configured.QUOTA_ACTION, action);
+    }
+    for (const action of ['', 'Stop', 'pause', 'disabled']) {
+        assert.throws(() => prepareFirebaseApi({ ...env(), QUOTA_ACTION: action }), /QUOTA_ACTION=off, stop or monitor/, action);
+    }
+    const template = fs.readFileSync(path.join(root, 'server/.env.firebase.example'), 'utf8');
+    assert.match(template, /^QUOTA_ACTION=off$/m, 'the deploy template matches the chosen default');
 });
 
 test('deployment publishes only the API function: no Hosting, no scheduled jobs, never Firestore Rules', () => {

@@ -308,7 +308,8 @@ const giftCodes = createGiftCodeService({ db, FieldValue });
 const vehicleImport = createVehicleImport({ db, FieldValue });
 const vehicleBulkDelete = createVehicleBulkDelete({ db });
 const maintenance = createMaintenance({ db, FieldValue, logger: console, timeZone: process.env.CRON_TIMEZONE, beforeRun: async () => {
-    await quota.refresh();
+    // With the guard off there is nothing to check, so Monitoring is not asked.
+    if (quota.action !== 'off') await quota.refresh();
     return !quota.isDraining();
 } });
 

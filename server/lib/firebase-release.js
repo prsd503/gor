@@ -13,14 +13,20 @@ function prepareFirebaseApi(env) {
     const defaults = {
         NODE_ENV: 'production', DATA_BACKEND: 'firestore', AUTH_MODE: 'firebase',
         SERVE_STATIC: '0', ENABLE_CRON: '0', QUOTA_SOURCE: 'monitoring',
-        QUOTA_ACTION: 'stop', QUOTA_THRESHOLD: '0.8', APP_CHECK_MODE: 'monitor',
+        QUOTA_ACTION: 'off', QUOTA_THRESHOLD: '0.8', APP_CHECK_MODE: 'monitor',
         MAX_INSTANCES: '2', CONCURRENCY: '20', FUNCTIONS_REGION: 'us-central1'
     };
     for (const [key, value] of Object.entries(defaults)) {
         if (env[key] === undefined) env[key] = value;
     }
-    for (const key of ['NODE_ENV', 'DATA_BACKEND', 'AUTH_MODE', 'SERVE_STATIC', 'ENABLE_CRON', 'QUOTA_SOURCE', 'QUOTA_ACTION', 'FUNCTIONS_REGION']) {
+    for (const key of ['NODE_ENV', 'DATA_BACKEND', 'AUTH_MODE', 'SERVE_STATIC', 'ENABLE_CRON', 'QUOTA_SOURCE', 'FUNCTIONS_REGION']) {
         if (env[key] !== defaults[key]) throw new Error(`Full Firebase API requires ${key}=${defaults[key]}.`);
+    }
+    // The 80% quota guard is optional. off (the default): never pause, no
+    // Monitoring calls; usage is watched in the Firebase console instead.
+    // stop: pause the API at QUOTA_THRESHOLD of the free tier. monitor: report only.
+    if (!['off', 'stop', 'monitor'].includes(env.QUOTA_ACTION)) {
+        throw new Error('Full Firebase API requires QUOTA_ACTION=off, stop or monitor.');
     }
     if (['1', 'true', 'yes', 'on'].includes(String(env.FIREBASE_READ_ONLY || '').trim().toLowerCase())) {
         throw new Error('Remove FIREBASE_READ_ONLY; this release enables authenticated full API routes.');
