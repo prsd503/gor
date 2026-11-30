@@ -149,6 +149,16 @@ can refuse a stranger **before** Firebase creates a session. Rules:
 
 - Reads Firestore `admins` then `guards`; disabled / inactive records never count,
   and an address with ambiguous legacy admin records returns `null`.
+- An email is never both an admin and a guard (`POST /api/guards` refuses an
+  admin's email), so the first record found decides. Each lookup reads
+  `admins/{email}`, then `guards/{email}` (the lowercase email as the document
+  ID): one read for an admin, two for a guard. Only when neither exists does it
+  look for older records saved under another key (the email as first typed, in
+  mixed case), through an index of such records. The index is built from one
+  read of each collection and reused until the API writes to that collection
+  or 10 minutes pass. So only an email that is neither (a stranger, a typo)
+  can cause a collection read. The same lookup backs the membership check on
+  every staff request (see "Guard portal" below for what that costs).
 - `null` is also the answer for an unknown address and for an internal failure,
   so the response cannot be used to tell "no account" from "lookup broke".
 - Rate-limited by the sign-in limiter (30 per 15 min per IP), `Cache-Control:
@@ -163,6 +173,41 @@ a security guard…"*, `admin`/`master` → *"This email is registered as a soci
 admin, not a guard…"*. A failed lookup says so instead of claiming the email is
 invalid, and a post-sign-in membership failure still signs the user out with the
 same message.
+
+## Guard portal (guard.html)
+
+```
+GET /api/guards?email=<own email>     (guard token)  → [{ id, email, name, name_lower, phone, society, societyId }]
+GET /api/guards?societyId=<id>        (staff token)  → the society's guards, same shape
+PATCH /api/societies/:societyId/active-guard  { activeGuardName, activeGuardPhone }
+GET /api/vehicles?societyId=<id>&vehicleNumber=<plate>
+POST /api/guards  { society, email, name, phone }   (admin token, admin portal)
+  → 409 { code: "email-is-admin" } when an admin record uses that email
+```
+
+`POST /api/guards` refuses an email that any admin record uses (active or not,
+including older mixed-case records), because the membership check stops at the
+first record it finds. The admin portal shows the server's message instead of
+"Guard saved successfully!".
+
+- After signing in, the page asks only for the guard's own record. The server
+  answers it from the record its membership check has just read, so it costs
+  no extra reads. Before, it read the society by name (every society) and the
+  society's whole guard list.
+- Every entry carries `societyId`, and the page names the society by id in
+  later requests: an id is one document read, a display name means searching
+  every society. Older servers without `societyId` still work; the page then
+  falls back to the name.
+- The guard list behind **Start your shift** is fetched when that card is first
+  opened (once per sign-in), not at every sign-in.
+- Membership checks reuse the answer "this email has no admin record" for up to
+  a minute and the older-keyed record index for up to 10 minutes (see "Sign-in
+  eligibility"). A found record is still re-read every 5 seconds, so disabling
+  or deleting a staff record takes effect as quickly as before.
+- A staff record added through the portals counts at once. Records added by
+  hand in the Firebase console can take a little longer, when the lowercase
+  email is the document ID: a guard up to 5 seconds, an admin up to a minute.
+  Under any other document ID, either can take up to 10 minutes.
 
 ## Resident vehicle entry (entry.html)
 

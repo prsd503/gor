@@ -426,10 +426,15 @@ document.getElementById('addGuardBtn')?.addEventListener('click', async () => {
             targetDocId = guards[0].id;
         }
 
-        await authenticatedFetch(`${API_BASE_URL}/guards`, {
+        const saveRes = await authenticatedFetch(`${API_BASE_URL}/guards`, {
             method: 'POST',
             body: JSON.stringify({ targetDocId, email, name, name_lower: nameLower, phone, society: assignedSociety })
         });
+        if (!saveRes.ok) {
+            // e.g. "This email belongs to a society admin…": say why, never "saved".
+            const body = await saveRes.json().catch(() => ({}));
+            return window.showModal(body && body.error ? String(body.error) : "Failed to save guard details.");
+        }
 
         window.showModal("Guard saved successfully!");
     } catch (err) {

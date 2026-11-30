@@ -21,6 +21,47 @@
         #result .result-row .result-label { flex: none; width: 108px; color: var(--ow-muted); font-size: 0.82rem; font-weight: 600; }
         #result .result-row .result-value { flex: 1 1 auto; font-weight: 600; overflow-wrap: anywhere; }
         #result:not(:empty) { margin-top: 12px; padding: 14px 16px; border-radius: var(--ow-radius); background: var(--ow-surface-2); border: 1px solid var(--ow-border); }
+        /* The shift card opens on demand, like the admin portal's cards. The
+           title is a real button; theme.css loads after this block, so these
+           selectors are scoped under main to outrank its button rules. */
+        main .section-heading { margin: 0; }
+        main .section-toggle {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            width: 100%;
+            min-height: 0;
+            margin: 0;
+            padding: 2px 0;
+            border-radius: 6px;
+            background: transparent;
+            color: inherit;
+            box-shadow: none;
+            font: inherit;
+            letter-spacing: inherit;
+            text-align: left;
+        }
+        main .section-toggle-label { display: inline-flex; align-items: center; gap: 8px; }
+        main .section-toggle-label svg { color: var(--ow-primary-text); }
+        main .section-toggle::after {
+            content: "";
+            flex: none;
+            width: 9px;
+            height: 9px;
+            margin-right: 6px;
+            border-right: 2px solid currentColor;
+            border-bottom: 2px solid currentColor;
+            opacity: 0.6;
+            transform: translateY(-3px) rotate(45deg);
+            transition: transform 0.2s ease;
+        }
+        main .section-toggle[aria-expanded="true"]::after { transform: translateY(2px) rotate(-135deg); }
+        main .section-toggle:not(:disabled):hover,
+        main .section-toggle:not(:disabled):active { transform: none; box-shadow: none; filter: none; }
+        main .section-toggle:focus-visible { box-shadow: 0 0 0 4px var(--ow-ring); }
+        main .section-body { margin-top: 14px; }
+        #guardListStatus:empty { display: none; }
     </style>
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f4f2ef" media="(prefers-color-scheme: light)">
@@ -97,18 +138,27 @@
 
         <!-- Portal Section -->
         <div id="portalSection" class="stack">
-            <section class="card shift-card" aria-labelledby="shiftTitle">
-                <h2 class="section-title" id="shiftTitle">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-                    Start your shift
-                </h2>
-                <label for="guardSelect">Guard on duty</label>
-                <select id="guardSelect"><option>Loading...</option></select>
-                <div class="form-actions">
-                    <button type="button" id="activateBtn" class="btn-block">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-                        Set me active
+            <!-- Starts closed: the society's guard list is fetched only when the
+                 guard opens this card (guard-logic.js, loadGuardList). -->
+            <section class="card shift-card" aria-labelledby="shiftTitle" data-section="shift">
+                <h2 class="section-title section-heading" id="shiftTitle">
+                    <button type="button" class="section-toggle" id="shiftToggle" aria-expanded="false" aria-controls="shiftBody">
+                        <span class="section-toggle-label">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                            Start your shift
+                        </span>
                     </button>
+                </h2>
+                <div class="section-body" id="shiftBody" hidden>
+                    <label for="guardSelect">Guard on duty</label>
+                    <select id="guardSelect" disabled><option value="">Loading guards…</option></select>
+                    <p class="note small" id="guardListStatus" role="status"></p>
+                    <div class="form-actions">
+                        <button type="button" id="activateBtn" class="btn-block" disabled>
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                            Set me active
+                        </button>
+                    </div>
                 </div>
             </section>
             <section class="card" aria-labelledby="lookupTitle">

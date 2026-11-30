@@ -445,7 +445,7 @@ npm run quota:status -- https://api.owlwatcher.tech/api
 
 Every item above is implemented on the current branch, in the same Firebase
 Cloud Function deployment (no architecture change). Behaviour is unchanged:
-`npm test` is 397 tests: 396 pass, 1 skipped, after `npm ci` in both the root
+`npm test` is 428 tests: 427 pass, 1 skipped, after `npm ci` in both the root
 and `server/` (without `server/node_modules`, `tests/dependency-smoke.test.js`
 fails; it is an environment check, not a product test).
 `npm run check` is clean. `tests/cost-reduction.test.js`
@@ -562,6 +562,50 @@ Tests: `tests/admin-sections.test.js` (sign-in fetches only the membership,
 each card fetches only its own data once, retry after a failure, society
 switch, edit, save, sign-out) and `tests/master-admin-controls.test.js`
 (the flat list for 103 flats stays within 4 reads).
+
+### Follow-up: guard portal and staff membership checks
+
+A guard's requests were the most expensive per request in the app. Every staff
+request runs a membership check, and for a guard that check found no
+`admins/{email}` record, so it fell back to reading the **whole `admins`
+collection** (to rule out an older admin record saved under a mixed-case key).
+That was cached for only 5 seconds, so nearly every search paid it again. The
+page also named the society by its display name, which costs a read of every
+society, and the guard's own-record request read the society's whole guard
+list.
+
+| Change | Where |
+| --- | --- |
+| A record keyed by the lowercase email decides: `admins/{email}`, then `guards/{email}`. An email is never both an admin and a guard, so a guard's checks never read the admins collection. `POST /api/guards` refuses an admin's email (409 `email-is-admin`) so it stays that way, and the admin portal shows why. | `lib/authorization.js`, `server/index.js`, `admin-logic.js` |
+| Only when neither record exists, older records saved under another key are looked up through an index of just those records. It is reused until the API writes to that collection or 10 minutes pass. A reused match is re-read with the 5 s membership TTL, so disabling or deleting a record still takes effect within seconds. | `lib/authorization.js` |
+| "This email has no admin record" is cached for a minute (`missTtlMs`); found records keep 5 s. A write through the API clears both. | `lib/authorization.js`, `lib/db-layer.js` |
+| A guard's own-record request is answered from the record the membership check just read. Guard entries carry `societyId`. | `server/index.js` |
+| The page names the society by id (falling back to the name on an older server), and fetches the guard list only when **Start your shift** is opened. "Set me active" and search errors are reported instead of being shown as success or "no vehicle". | `guard.html`, `guard-logic.js` |
+
+Measured on the real API with the production 60 s cache (5 societies, 9 admin
+records, 8 guards, `tests/guard-session-reads.test.js`):
+
+| Step | Before | After |
+| --- | --- | --- |
+| Sign-in check (staff role) | 11 | **2** |
+| Guard's own record | 12 | **1** |
+| Guard list (Start your shift) | 0 (already read above) | 5, only when opened |
+| A search 6 s later | 19 | **3** |
+| A search 1 min later | 19 | **4** |
+
+For the whole session above (sign-in, a search, the shift card, two later
+searches, and signing in again two hours later) that is 19 reads instead of 85.
+No step reads the admins collection now. Only an email that is neither an
+admin nor a guard (a stranger, or a typo on the sign-in page) still reads both
+collections, at most once per 10 minutes per server, to rule out older
+records.
+
+Tests: `tests/staff-membership-cache.test.js` (read counts with a fake clock,
+the lookup order, older mixed-case records, quick revocation, records added by
+hand), `tests/guard-session-reads.test.js` (the numbers above, and saving a
+guard with an admin's email), `tests/guard-portal.test.js` (the page's
+requests) and `tests/admin-sections.test.js` (the admin portal shows the
+refusal).
 
 ### Verifying after deploy
 

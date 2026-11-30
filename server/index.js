@@ -1065,6 +1065,19 @@ app.get('/api/guards', requireStaff, async (req, res) => {
         if (membership.role === 'guard' && email && email !== membership.email) {
             return res.status(403).json({ error: 'Guards may only view their own membership.', code: 'self-only' });
         }
+        // A guard asking for their own record (the guard portal does this right
+        // after signing in): the membership check has just read that record,
+        // so answer from it instead of reading the society's whole guard list.
+        if (membership.role === 'guard' && email && !req.query.society && !req.query.societyId && !req.query.name_lower) {
+            const own = await db.collection('guards').doc(membership.membershipId).get({ ttlMs: 5000 });
+            if (!own.exists) return res.json([]);
+            const data = own.data() || {};
+            return res.json([{
+                id: own.id, email: data.email || own.id, name: data.name || '',
+                name_lower: data.name_lower || normalizeAuthValue(data.name), phone: data.phone || '',
+                society: membership.societyName, societyId: membership.societyId
+            }]);
+        }
 
         let society = null;
         if (requested) {
@@ -1104,7 +1117,10 @@ app.get('/api/guards', requireStaff, async (req, res) => {
             return {
                 id: doc.id, email: data.email || doc.id, name: data.name || '',
                 name_lower: data.name_lower || normalizeAuthValue(data.name), phone: data.phone || '',
-                society: society ? society.name : (data.society || data.societyName || '')
+                society: society ? society.name : (data.society || data.societyName || ''),
+                // Pages pass this back instead of the name: a society id is one
+                // document read, a name means searching every society.
+                societyId: society ? society.id : (data.societyId || '')
             };
         });
         return res.json(guards);
@@ -2161,6 +2177,12 @@ app.post('/api/guards', requireAdminForSociety(req => requestedSociety(req)), as
         const society = req.authorizedSociety;
         const docId = String(targetDocId || normalizedEmail).trim();
         if (!docId || docId.length > 180 || docId.includes('/')) return res.status(400).json({ error: 'Invalid guard record ID.' });
+        // An email is never both an admin and a guard: the membership check
+        // stops at the first record it finds (lib/authorization.js), so a
+        // guard record must not reuse an admin's email.
+        if (await authorization.hasAdminRecord(normalizedEmail)) {
+            return res.status(409).json({ error: 'This email belongs to a society admin. Use a different email for the guard.', code: 'email-is-admin' });
+        }
         const ref = db.collection('guards').doc(docId);
         const existing = await ref.get({ fresh: true });
         if (existing.exists && !recordMatchesSociety(existing.data() || {}, existing.id, society)) {

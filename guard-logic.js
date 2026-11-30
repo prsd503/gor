@@ -3,7 +3,12 @@ import { signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordRe
 
 const API_BASE = (window.OWL_API_BASE || 'https://us-central1-finder-owl.cloudfunctions.net/api');
 const NG_HEADERS = { 'ngrok-skip-browser-warning': 'true' };
+// The guard's society, as the server's id when it sends one: an id is one
+// document read on the server, a display name means searching every society.
+// assignedSocietyName is only for messages.
 let assignedSociety = "";
+let assignedSocietyName = "";
+let societyIsId = false;
 
 // Only addresses registered in Firestore `guards` may use this portal, and only
 // for their own guard profile. Checked before Firebase auth (so no session is
@@ -48,7 +53,117 @@ function setSignedOutView() {
     if (login) login.style.display = 'block';
     if (portal) portal.style.display = 'none';
     if (logout) logout.style.display = 'none';
+    assignedSociety = assignedSocietyName = '';
+    societyIsId = false;
+    resetShiftCard();
 }
+
+function escapeText(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[char]));
+}
+
+// "societyId=aangan" when the server gave an id, otherwise the old name form.
+function societyQuery(nameParameter) {
+    return `${societyIsId ? 'societyId' : nameParameter}=${encodeURIComponent(assignedSociety)}`;
+}
+
+// --- Start your shift: opens on demand ----------------------------------------
+// The society's guard list is needed only to pick who is on duty, so it is
+// fetched the first time the shift card is opened (once per sign-in; a failed
+// load is retried on the next open), not at every sign-in or page open.
+let guardListPromise = null;
+
+function shiftParts() {
+    return {
+        toggle: document.getElementById('shiftToggle'),
+        body: document.getElementById('shiftBody'),
+        select: document.getElementById('guardSelect'),
+        activate: document.getElementById('activateBtn'),
+        status: document.getElementById('guardListStatus')
+    };
+}
+
+function isShiftOpen() {
+    const { toggle } = shiftParts();
+    return Boolean(toggle) && toggle.getAttribute('aria-expanded') === 'true';
+}
+
+function setGuardOptions(guards, placeholder) {
+    const { select, activate } = shiftParts();
+    if (!select) return;
+    select.innerHTML = '';
+    if (placeholder) {
+        select.append(new Option(placeholder, ''));
+    } else {
+        guards.forEach(guard => {
+            const option = new Option(guard.name, guard.name);
+            option.dataset.phone = guard.phone || '';
+            select.append(option);
+        });
+    }
+    const ready = !placeholder && guards.length > 0;
+    select.disabled = !ready;
+    if (activate) activate.disabled = !ready;
+}
+
+async function fetchGuardList() {
+    const { status } = shiftParts();
+    const society = assignedSociety;
+    setGuardOptions([], 'Loading guards…');
+    if (status) status.textContent = '';
+    try {
+        const res = await authenticatedFetch(`${API_BASE}/guards?${societyQuery('society')}`);
+        if (!res.ok) throw new Error(`Guard list failed (${res.status})`);
+        const guards = await res.json();
+        if (!Array.isArray(guards)) throw new Error('Invalid guard list.');
+        if (society !== assignedSociety) return false;
+        const named = guards.filter(guard => guard && guard.name);
+        if (named.length) setGuardOptions(named);
+        else setGuardOptions([], 'No guards are registered for this society yet.');
+        return true;
+    } catch (e) {
+        console.error('Guard list error:', e);
+        if (society === assignedSociety) {
+            setGuardOptions([], 'Could not load the guard list.');
+            if (status) status.textContent = 'Could not load the guard list. Close and reopen this section to try again.';
+        }
+        return false;
+    }
+}
+
+function loadGuardList() {
+    if (!guardListPromise) {
+        const attempt = fetchGuardList().then(loaded => {
+            if (!loaded && guardListPromise === attempt) guardListPromise = null;
+            return loaded;
+        });
+        guardListPromise = attempt;
+    }
+    return guardListPromise;
+}
+
+function setShiftOpen(open) {
+    const { toggle, body } = shiftParts();
+    if (!toggle || !body) return Promise.resolve(false);
+    toggle.setAttribute('aria-expanded', String(open));
+    body.hidden = !open;
+    return open && assignedSociety ? loadGuardList() : Promise.resolve(true);
+}
+
+// A new sign-in (or sign-out): close the card and forget the old list.
+function resetShiftCard() {
+    guardListPromise = null;
+    setShiftOpen(false);
+    setGuardOptions([], 'Loading guards…');
+    const { status } = shiftParts();
+    if (status) status.textContent = '';
+}
+
+document.getElementById('shiftToggle')?.addEventListener('click', () => setShiftOpen(!isShiftOpen()));
+
+window.OwGuardPortal = { setShiftOpen, isShiftOpen, loadGuardList };
 
 async function initializeGuardPortal(email) {
     try {
@@ -57,6 +172,8 @@ async function initializeGuardPortal(email) {
             await currentUser.getIdToken(true);
         }
 
+        // One request: the guard's own record says who they are and which
+        // society they work for. Nothing else is fetched until it is needed.
         const res = await authenticatedFetch(`${API_BASE}/guards?email=${encodeURIComponent(email)}`);
         const guardsList = await res.json();
         
@@ -67,18 +184,11 @@ async function initializeGuardPortal(email) {
             return;
         }
         
-        assignedSociety = guardsList[0].society; 
-        
-        const societyRes = await authenticatedFetch(`${API_BASE}/guards?society=${encodeURIComponent(assignedSociety)}`);
-        const societyGuards = await societyRes.json();
-        const select = document.getElementById('guardSelect');
-        
-        if (select) {
-            select.innerHTML = "";
-            societyGuards.forEach(data => {
-                select.innerHTML += `<option value="${data.name}" data-phone="${data.phone}">${data.name}</option>`;
-            });
-        }
+        const profile = guardsList[0];
+        assignedSocietyName = profile.society || '';
+        societyIsId = Boolean(profile.societyId);
+        assignedSociety = profile.societyId || profile.society;
+        resetShiftCard();
         
         document.getElementById('login-section').style.display = 'none';
         document.getElementById('portalSection').style.display = 'block';
@@ -175,10 +285,12 @@ document.getElementById('activateBtn')?.addEventListener('click', async () => {
     const select = document.getElementById('guardSelect');
     if (!select || !assignedSociety) return;
     
+    if (!select.value) return window.showModal("Choose the guard on duty first.");
+
     try {
         const selectedOption = select.options[select.selectedIndex];
         
-        await authenticatedFetch(`${API_BASE}/societies/${encodeURIComponent(assignedSociety)}/active-guard`, {
+        const res = await authenticatedFetch(`${API_BASE}/societies/${encodeURIComponent(assignedSociety)}/active-guard`, {
             method: 'PATCH',
             headers: {
                 'Content-Type': 'application/json'
@@ -188,8 +300,9 @@ document.getElementById('activateBtn')?.addEventListener('click', async () => {
                 activeGuardPhone: selectedOption ? selectedOption.dataset.phone : "" 
             })
         });
+        if (!res.ok) throw new Error(`Activation failed (${res.status})`);
         
-        window.showModal("Duty activated successfully for " + assignedSociety);
+        window.showModal("Duty activated successfully for " + (assignedSocietyName || assignedSociety));
     } catch (e) {
         console.error("Activation error:", e);
         window.showModal("Failed to activate duty.");
@@ -201,13 +314,18 @@ document.getElementById('searchBtn')?.addEventListener('click', async () => {
     if (!vNum) return window.showModal("Enter a valid vehicle number.");
 
     try {
-        const res = await authenticatedFetch(`${API_BASE}/vehicles?societyName=${encodeURIComponent(assignedSociety)}&vehicleNumber=${encodeURIComponent(vNum)}`);
+        // One targeted lookup by plate; the society id spares the server a
+        // search through every society.
+        const res = await authenticatedFetch(`${API_BASE}/vehicles?${societyQuery('societyName')}&vehicleNumber=${encodeURIComponent(vNum)}`);
+        if (!res.ok) throw new Error(`Search failed (${res.status})`);
         const vehicles = await res.json();
         const resultDiv = document.getElementById('result');
         
-        if (vehicles.length > 0) {
+        if (Array.isArray(vehicles) && vehicles.length > 0) {
             const d = vehicles[0];
-            resultDiv.innerHTML = `<div style="font-family: sans-serif;">Flat/Name: <b>${d.flatNumber}</b><br><a href="tel:${d.mobileNumber}">📞 Call: ${d.mobileNumber}</a></div>`;
+            // Resident-entered text: shown as text, never as markup.
+            const phone = String(d.mobileNumber || '').replace(/[^\d+]/g, '');
+            resultDiv.innerHTML = `<div style="font-family: sans-serif;">Flat/Name: <b>${escapeText(d.flatNumber)}</b><br><a href="tel:${escapeText(phone)}">📞 Call: ${escapeText(d.mobileNumber)}</a></div>`;
         } else {
             window.showModal("No vehicle found for this society.");
             resultDiv.innerHTML = "";

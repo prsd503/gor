@@ -24,6 +24,8 @@ function loadAdmin(t, { isMaster = false } = {}) {
     const { window } = dom;
     const calls = [];
     const failing = new Set();
+    // "METHOD /suffix" -> [status, body]: a test's own answer for one request.
+    const replies = new Map();
     let vehicles = [];
     window.OWL_API_BASE = 'https://api.test/api';
     window.fetch = async (url, options = {}) => {
@@ -33,6 +35,10 @@ function loadAdmin(t, { isMaster = false } = {}) {
         calls.push({ method, pathname, query: parsed.searchParams, label: `${method} ${pathname}` });
         const reply = (body, status = 200) => ({ ok: status < 400, status, json: async () => body });
         if ([...failing].some(suffix => pathname.endsWith(suffix))) return reply({ error: 'Unavailable' }, 503);
+        for (const [key, [status, body]] of replies) {
+            const [replyMethod, suffix] = key.split(' ');
+            if (method === replyMethod && pathname.endsWith(suffix)) return reply(body, status);
+        }
         if (pathname.endsWith('/config')) return reply({ teamPhone: '917567184961' });
         if (pathname.endsWith('/admins')) return reply({ society: 'Aangan', societyId: 'aangan', isMaster });
         if (pathname.endsWith('/admins/verify-society')) {
@@ -82,7 +88,7 @@ function loadAdmin(t, { isMaster = false } = {}) {
     const toggle = name => card(name).querySelector('.section-toggle');
     const body = name => doc.getElementById(toggle(name).getAttribute('aria-controls'));
     return {
-        window, doc, calls, failing, card, toggle, body,
+        window, doc, calls, failing, replies, card, toggle, body,
         setVehicles(list) { vehicles = list; },
         isOpen: name => toggle(name).getAttribute('aria-expanded') === 'true' && !body(name).hidden,
         // Requests made after `mark`, as "METHOD /path" (config is the page's
@@ -299,4 +305,25 @@ test('Speed up reads with no society name opens the spin counts card to ask for 
     assert.equal(page.isOpen('spins'), true);
     assert.match(doc.getElementById('maintenanceStatus').textContent, /Society spin counts/);
     assert.deepEqual(page.since(mark), []);
+});
+
+test('saving a guard reports the server\'s refusal instead of "saved"', async t => {
+    const page = loadAdmin(t);
+    const { doc } = page;
+    await page.signIn();
+    await page.click(page.toggle('guards'));
+    doc.getElementById('gEmail').value = 'admin2@aangan.in';
+    doc.getElementById('gName').value = 'Ramesh';
+    doc.getElementById('gPhone').value = '9000000001';
+    page.replies.set('POST /guards', [409, { error: 'This email belongs to a society admin. Use a different email for the guard.', code: 'email-is-admin' }]);
+    await page.click(doc.getElementById('addGuardBtn'));
+    assert.equal(doc.getElementById('modalMessage').textContent, 'This email belongs to a society admin. Use a different email for the guard.');
+
+    page.replies.set('POST /guards', [200, { success: true }]);
+    await page.click(doc.getElementById('addGuardBtn'));
+    assert.equal(doc.getElementById('modalMessage').textContent, 'Guard saved successfully!');
+
+    page.replies.set('POST /guards', [500, {}]);
+    await page.click(doc.getElementById('addGuardBtn'));
+    assert.equal(doc.getElementById('modalMessage').textContent, 'Failed to save guard details.');
 });

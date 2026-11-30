@@ -16,11 +16,72 @@ function strings(value) {
 // brand-new write pass `ttlMs: 0`.
 const MEMBERSHIP_CACHE_MS = 5000;
 
+// Staff records written by this API are keyed by the lowercase email, so one
+// direct read finds them. Older records can sit under another key (the email as
+// first typed, in mixed case, or an `email` field that differs from the key),
+// and finding those needs the whole collection. That whole-collection read is
+// kept as an index of such records only, and reused until this API writes to
+// the collection or STAFF_INDEX_CACHE_MS passes. A reused index only names
+// candidates: each is read again with the membership TTL, so disabling or
+// deleting a record still takes effect within seconds. A record added by hand
+// in the Firebase console under a non-lowercase key can take up to this long to
+// be recognised; records added through the portals are found at once.
+const STAFF_INDEX_CACHE_MS = 10 * 60 * 1000;
+
+// "This email has no admin record" may be reused for a minute (the API's normal
+// read-cache time), so a guard's requests do not each pay for a missing admin
+// document. A found admin record keeps the short membership TTL, and adding an
+// admin through the portal clears this at once.
+const ADMIN_MISS_CACHE_MS = 60000;
+
 function createAuthorization(options) {
     const db = options.db;
     const authMode = options.authMode || 'firebase';
     const membershipTtlMs = options.membershipTtlMs !== undefined ? options.membershipTtlMs : MEMBERSHIP_CACHE_MS;
+    const staffIndexTtlMs = options.staffIndexTtlMs !== undefined ? options.staffIndexTtlMs : STAFF_INDEX_CACHE_MS;
+    const adminMissTtlMs = options.adminMissTtlMs !== undefined
+        ? options.adminMissTtlMs
+        : (membershipTtlMs > 0 ? ADMIN_MISS_CACHE_MS : 0);
+    const now = typeof options.now === 'function' ? options.now : () => Date.now();
     if (!db) throw new Error('createAuthorization requires a database handle.');
+
+    // The direct, lowercase-email read of one staff record.
+    function directRecord(collectionName, email) {
+        const readOptions = { ttlMs: membershipTtlMs };
+        if (collectionName === 'admins' && adminMissTtlMs > 0) readOptions.missTtlMs = adminMissTtlMs;
+        return db.collection(collectionName).doc(email).get(readOptions);
+    }
+
+    // Records for `email` that the direct read cannot find (see
+    // STAFF_INDEX_CACHE_MS). The index is per collection: email -> ids of the
+    // records stored under some other key.
+    const staffIndexes = new Map();
+    async function otherKeyedRecords(collectionName, email) {
+        const version = typeof db.collectionVersion === 'function' ? db.collectionVersion(collectionName) : null;
+        const cached = staffIndexes.get(collectionName);
+        if (cached && version !== null && cached.version === version && cached.expires > now()) {
+            const ids = cached.byEmail.get(email) || [];
+            const docs = await Promise.all(ids.map(id => db.collection(collectionName).doc(id).get({ ttlMs: membershipTtlMs })));
+            return docs.filter(doc => doc.exists);
+        }
+        const snapshot = await db.collection(collectionName).get({ ttlMs: membershipTtlMs });
+        const byEmail = new Map();
+        const matches = [];
+        snapshot.forEach(doc => {
+            const data = doc.data() || {};
+            const key = normalize(data.email || doc.id);
+            if (!key || doc.id === key) return; // the direct read finds this one
+            if (!byEmail.has(key)) byEmail.set(key, []);
+            byEmail.get(key).push(doc.id);
+            if (key === email) matches.push(doc);
+        });
+        // The version was taken before the read, so a write that lands while
+        // the read is in flight makes the next lookup rebuild the index.
+        if (staffIndexTtlMs > 0 && version !== null) {
+            staffIndexes.set(collectionName, { version, expires: now() + staffIndexTtlMs, byEmail });
+        }
+        return matches;
+    }
 
     async function resolveSociety(identifier) {
         const target = normalize(identifier);
@@ -62,26 +123,41 @@ function createAuthorization(options) {
         return !boundUid || String(boundUid) === String(uid || '');
     }
 
-    async function membershipRecords(collectionName, user) {
-        const email = normalize(user.email);
-        const uid = String(user.uid || '');
-        if (!email || !uid) return [];
+    // The staff records for one email. An email is never both an admin and a
+    // guard (POST /api/guards refuses an admin's email), so the first record
+    // found decides and the other collection is not searched:
+    //   1. admins/{email}, then guards/{email}: one document read each;
+    //   2. only when neither exists, older records saved under another key
+    //      (the email as first typed, in mixed case), admins first.
+    // So a guard's checks never read the admins collection, and nobody whose
+    // record is keyed by the lowercase email causes a collection read.
+    // `accept` filters records (identity binding for the membership check).
+    async function staffRecords(email, accept) {
+        const direct = async collectionName => {
+            try {
+                const doc = await directRecord(collectionName, email);
+                return doc.exists && accept(doc) ? [doc] : [];
+            } catch (_) {
+                return []; // Continue through the compatibility lookup.
+            }
+        };
+        const admins = await direct('admins');
+        if (admins.length) return { admins, guards: [] };
+        const guards = await direct('guards');
+        if (guards.length) return { admins: [], guards };
+        const olderAdmins = (await otherKeyedRecords('admins', email)).filter(accept);
+        if (olderAdmins.length) return { admins: olderAdmins, guards: [] };
+        return { admins: [], guards: (await otherKeyedRecords('guards', email)).filter(accept) };
+    }
 
-        const found = new Map();
-        try {
-            const direct = await db.collection(collectionName).doc(email).get({ ttlMs: membershipTtlMs });
-            if (direct.exists && identityMatches(direct, email, uid)) found.set(direct.id, direct);
-        } catch (_) { /* Continue through compatibility lookup. */ }
-
-        // Older records have a doc ID that preserves the email's original case,
-        // or a differently-cased `email` field. This fallback is server-only.
-        if (found.size === 0) {
-            const snapshot = await db.collection(collectionName).get({ ttlMs: membershipTtlMs });
-            snapshot.forEach(doc => {
-                if (identityMatches(doc, email, uid)) found.set(doc.id, doc);
-            });
-        }
-        return [...found.values()];
+    // Does any admin record (active or not) use this email? A write-path check,
+    // so the direct read is never served from the cache.
+    async function hasAdminRecord(rawEmail) {
+        const email = normalize(rawEmail);
+        if (!email) return false;
+        const direct = await db.collection('admins').doc(email).get({ fresh: true });
+        if (direct.exists) return true;
+        return (await otherKeyedRecords('admins', email)).length > 0;
     }
 
     async function resolveMembership(user) {
@@ -101,7 +177,7 @@ function createAuthorization(options) {
         const email = normalize(user.email);
         if (!email || !user.uid) return null;
 
-        const admins = await membershipRecords('admins', user);
+        const { admins, guards } = await staffRecords(email, doc => identityMatches(doc, email, user.uid));
         const master = admins.find(doc => {
             const data = doc.data() || {};
             return data.isMaster === true && data.disabled !== true && data.active !== false;
@@ -127,7 +203,6 @@ function createAuthorization(options) {
             return { role: 'admin', uid: user.uid, email, membershipId: record.id, societyId: society.id, societyName: society.name };
         }
 
-        const guards = await membershipRecords('guards', user);
         if (guards.length !== 1) return null;
         const record = guards[0];
         const data = record.data() || {};
@@ -142,37 +217,25 @@ function createAuthorization(options) {
     // This is look-up only: it proves nothing, and the token-backed
     // resolveMembership() above stays the real gate after sign-in. Records that
     // are disabled or inactive never count, and an email with ambiguous legacy
-    // admin records fails closed.
+    // admin records fails closed. It finds records the same way as the
+    // membership check (staffRecords), so the two always agree.
     async function lookupStaffRole(rawEmail) {
         const email = normalize(rawEmail);
         if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
 
-        const recordsFor = async collectionName => {
-            const found = new Map();
-            try {
-                const direct = await db.collection(collectionName).doc(email).get({ ttlMs: membershipTtlMs });
-                if (direct.exists) found.set(direct.id, direct);
-            } catch (_) { /* Fall through to the email-field scan. */ }
-            if (found.size === 0) {
-                const snapshot = await db.collection(collectionName).get({ ttlMs: membershipTtlMs });
-                snapshot.forEach(doc => {
-                    const data = doc.data() || {};
-                    if (normalize(data.email || doc.id) === email) found.set(doc.id, doc);
-                });
-            }
-            return [...found.values()].filter(doc => {
-                const data = doc.data() || {};
-                return data.disabled !== true && data.active !== false;
-            });
-        };
+        const records = await staffRecords(email, () => true);
+        const active = docs => docs.filter(doc => {
+            const data = doc.data() || {};
+            return data.disabled !== true && data.active !== false;
+        });
 
-        const admins = await recordsFor('admins');
+        const admins = active(records.admins);
         const master = admins.find(doc => (doc.data() || {}).isMaster === true);
         if (master) return 'master';
         if (admins.length === 1) return 'admin';
         if (admins.length > 1) return null;
 
-        const guards = await recordsFor('guards');
+        const guards = active(records.guards);
         return guards.length === 1 ? 'guard' : null;
     }
 
@@ -228,7 +291,7 @@ function createAuthorization(options) {
         };
     }
 
-    return { resolveSociety, resolveMembership, lookupStaffRole, requireStaff, requireMaster, requireSociety };
+    return { resolveSociety, resolveMembership, lookupStaffRole, hasAdminRecord, requireStaff, requireMaster, requireSociety };
 }
 
 module.exports = { createAuthorization, normalize };

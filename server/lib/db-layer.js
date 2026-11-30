@@ -116,6 +116,11 @@ function createDbLayer(rawDb, options = {}) {
             path: rawRef.path,
             ref: rawRef,
             parent: rawRef.parent,
+            /* `missTtlMs` keeps the answer "this document does not exist" for a
+             * different time than a found document. Authorization uses it: a
+             * found membership keeps its short TTL (so revoking is quick), while
+             * "not an admin" may be reused for longer. A write to the
+             * collection through this layer still drops it at once. */
             async get(getOptions = {}) {
                 const fresh = Boolean(getOptions && getOptions.fresh);
                 const ttl = ttlFor(getOptions && getOptions.ttlMs);
@@ -125,7 +130,10 @@ function createDbLayer(rawDb, options = {}) {
                 }
                 const version = versionOf(name);
                 const snapshot = countRead(await rawRef.get());
-                if (!fresh) cacheWith(name, key, snapshot, version, ttl);
+                const storeTtl = getOptions && getOptions.missTtlMs !== undefined && !snapshot.exists
+                    ? ttlFor(getOptions.missTtlMs)
+                    : ttl;
+                if (!fresh && ttl > 0) cacheWith(name, key, snapshot, version, storeTtl);
                 return snapshot;
             },
             async set(value, setOptions) {
@@ -327,7 +335,12 @@ function createDbLayer(rawDb, options = {}) {
     const db = {
         collection,
         batch,
-        runTransaction
+        runTransaction,
+        // Changes whenever this layer writes to (or drops the cache of) the
+        // collection; null while caching is off. Lets a caller keep a derived
+        // result, such as the legacy staff-record index in authorization.js,
+        // exactly as long as the data under it is unchanged.
+        collectionVersion: name => (ttlMs === 0 ? null : versionOf(name))
     };
 
     return {
