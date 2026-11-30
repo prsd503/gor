@@ -1386,29 +1386,17 @@ app.get('/api/societies/:societyIdentifier/flats', requireAdminForSociety(req =>
         const society = req.authorizedSociety;
         const flats = [...new Set(publicSociety(society).flatList.map(flat => String(flat).trim()).filter(Boolean))]
             .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
-        // Per-flat counts only need the number of documents, so they are aggregate
-        // counts (billed per thousand) instead of reading the whole registry twice.
-        const counts = {};
-        for (const flat of flats) {
-            const byType = { '2-Wheeler': 0, '4-Wheeler': 0, other: 0 };
-            const forFlat = db.collection('vehicles').where('flatNumber', '==', flat);
-            const [two, four, total] = await Promise.all([
-                forFlat.where('vehicleType', '==', '2-Wheeler').count(),
-                forFlat.where('vehicleType', '==', '4-Wheeler').count(),
-                forFlat.count()
-            ]);
-            byType['2-Wheeler'] = two;
-            byType['4-Wheeler'] = four;
-            byType.other = Math.max(0, total - two - four);
-            counts[flat] = byType;
-        }
+        // Only the list itself. The response used to carry per-flat vehicle
+        // counts: three uncached count queries per flat, each billed at least
+        // one read (about 600 reads per call for a 200-flat society), counting
+        // other societies' flats of the same name too, and shown by no page.
+        // POST /api/vehicles still enforces the per-flat allowances.
         return res.set('Cache-Control', 'private, no-store').json({
             societyId: society.id,
             society: society.name,
             flats,
             max2Wheeler: Number.isInteger((society.data || {}).max2Wheeler) ? society.data.max2Wheeler : null,
-            max4Wheeler: Number.isInteger((society.data || {}).max4Wheeler) ? society.data.max4Wheeler : null,
-            counts
+            max4Wheeler: Number.isInteger((society.data || {}).max4Wheeler) ? society.data.max4Wheeler : null
         });
     } catch (_) { return res.status(503).json({ error: 'Flat numbers could not be loaded.' }); }
 });

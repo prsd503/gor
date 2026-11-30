@@ -216,13 +216,14 @@ typed, and a flat with no allowance left says so.
 
 ```
 GET /api/societies/:societyIdentifier/flats   (admin token, that society or master)
-→ { societyId, society, flats[], max2Wheeler, max4Wheeler, counts{ flat: { '2-Wheeler', '4-Wheeler', other } } }
+→ { societyId, society, flats[], max2Wheeler, max4Wheeler }
 ```
 
-`societies/:id/flatList`, de-duplicated and in natural order, plus the current
-per-flat vehicle counts. The admin add/edit form uses `flats` as its dropdown;
-`POST /api/vehicles` still re-validates and answers `400 Flat is not registered
-in this society.` for anything else.
+`societies/:id/flatList`, de-duplicated and in natural order. The admin add/edit
+form uses `flats` as its dropdown; `POST /api/vehicles` still re-validates and
+answers `400 Flat is not registered in this society.` for anything else. The
+response no longer carries per-flat vehicle counts: they cost three count
+queries per flat on every call and no page used them.
 
 **Per-flat allowances.** `PATCH /api/societies/:id/limits` sets
 `max2Wheeler` / `max4Wheeler` (0-100). Every vehicle write - admin edits

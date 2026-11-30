@@ -17,7 +17,7 @@ async function startApi(t, options = {}) {
     const file = path.join(dir, 'db.json');
     const db = createLocalStore({ file });
     await db.collection('societies').doc('aangan').set({
-        name: 'Aangan', flatList: ['A1-103', 'A1-104', 'B2-201'],
+        name: 'Aangan', flatList: options.flatList || ['A1-103', 'A1-104', 'B2-201'],
         max4Wheeler: options.max4 === undefined ? 1 : options.max4,
         max2Wheeler: options.max2 === undefined ? 2 : options.max2
     });
@@ -65,7 +65,8 @@ async function startApi(t, options = {}) {
     const { token } = await login.json();
     const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
     return {
-        db, headers, base,
+        db, headers, base, app,
+        reads: () => app.dataLayer.counters.reads,
         async get(pathname) {
             const res = await fetch(base + pathname, { headers });
             return { status: res.status, body: await res.json().catch(() => null) };
@@ -77,16 +78,21 @@ async function startApi(t, options = {}) {
     };
 }
 
-test('the flat list endpoint returns registered flats in natural order with per-flat counts', async (t) => {
-    const api = await startApi(t);
+test('the flat list endpoint returns registered flats in natural order, at a cost that does not grow with the flats', async (t) => {
+    // 103 flats, out of order and with a repeat. The endpoint used to run three
+    // count queries per flat as well (over 300 reads per call) for counts no
+    // page used.
+    const many = Array.from({ length: 100 }, (_, i) => `C-${100 - i}`);
+    const api = await startApi(t, { flatList: ['B2-201', 'A1-104', 'A1-103', 'A1-104', ...many] });
+    const before = api.reads();
     const result = await api.get('/api/societies/Aangan/flats');
+    const reads = api.reads() - before;
     assert.equal(result.status, 200, JSON.stringify(result.body));
-    assert.deepEqual(result.body.flats, ['A1-103', 'A1-104', 'B2-201']);
+    assert.deepEqual(result.body.flats, ['A1-103', 'A1-104', 'B2-201', ...many.slice().reverse()]);
     assert.equal(result.body.max4Wheeler, 1);
     assert.equal(result.body.max2Wheeler, 2);
-    assert.equal(result.body.counts['A1-103']['4-Wheeler'], 1);
-    assert.equal(result.body.counts['A1-103']['2-Wheeler'], 1);
-    assert.equal(result.body.counts['A1-104']['2-Wheeler'], 1);
+    assert.equal('counts' in result.body, false, 'no per-flat counts');
+    assert.ok(reads <= 4, `the flat list cost ${reads} reads`);
 });
 
 test('an admin add is refused when the flat is already at its 4-wheeler limit', async (t) => {
