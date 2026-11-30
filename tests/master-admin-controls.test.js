@@ -205,6 +205,11 @@ function loadAdmin(t, { isMaster = true, flats = ['A1-103', 'A1-104', 'B2-201'] 
     window.fetch = async (url, options = {}) => {
         const parsed = new URL(String(url), window.location.href);
         calls.push({ pathname: parsed.pathname, body: options.body ? JSON.parse(options.body) : null, method: options.method || 'GET' });
+        // A test may answer a request itself, e.g. by sending it to the real API.
+        if (window.__forward) {
+            const forwarded = await window.__forward(parsed, options);
+            if (forwarded) return forwarded;
+        }
         if (parsed.pathname.endsWith('/admins/verify-society')) return { ok: true, json: async () => ({ exists: true }) };
         if (parsed.pathname.endsWith('/societies/Aangan') || parsed.pathname.endsWith('/societies/Bloom')) {
             if (window.__flatLoadReject) return { ok: false, status: 503, json: async () => ({ error: 'Failed' }) };
@@ -500,6 +505,50 @@ test('master form loads, validates, saves, and clears the selected society cap',
     saved = calls.filter(call => call.pathname.endsWith('/vehicle-cap')).at(-1);
     assert.equal(saved.body.maxTotalVehicles, null);
     assert.match(doc.getElementById('modalMessage').textContent, /limit updated/i);
+});
+
+test('the spin-history prune button reports how many records the server really deleted', async t => {
+    const today = require('../server/lib/notices').istDate();
+    const api = await startApi(t, {
+        role: 'master',
+        seedSpins: async (db) => {
+            // Two attempts past the 7-day retention and one from today.
+            for (const id of ['old-attempt-1', 'old-attempt-2']) {
+                await db.collection('contestAttempts').doc(id).set({ societyId: 'aangan', date: '2020-01-01', spinCount: 1, won: false });
+            }
+            await db.collection('contestAttempts').doc('todays-attempt').set({ societyId: 'aangan', date: today, spinCount: 1, won: false });
+            // One day bucket past the 5-year retention and one from today.
+            await db.collection('spinStats').doc('aangan_2015-01-01').set({ societyId: 'aangan', societyName: 'Aangan', date: '2015-01-01', spinCount: 3 });
+            await db.collection('spinStats').doc(`aangan_ist_${today}`).set({ societyId: 'aangan', societyName: 'Aangan', date: today, spinCount: 2 });
+        }
+    });
+    const { window, doc } = loadAdmin(t);
+    // The button's request goes to the real server, so the page reads the
+    // server's actual reply instead of a hand-written one.
+    window.__forward = async (parsed, options) => {
+        if (!parsed.pathname.endsWith('/maintenance/prune-spin-history')) return null;
+        const res = await fetch(api.base + parsed.pathname, { method: options.method || 'GET', headers: api.headers });
+        const body = await res.json();
+        return { ok: res.ok, status: res.status, json: async () => body };
+    };
+    const status = doc.getElementById('maintenanceStatus');
+    const button = doc.getElementById('btnPruneSpinHistory');
+    const finished = async () => {
+        for (let i = 0; i < 100 && (button.disabled || !/^(Done|Could not)/.test(status.textContent)); i += 1) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        return status.textContent;
+    };
+
+    await new Promise(resolve => setTimeout(resolve, 60));
+    button.click();
+    assert.equal(await finished(), 'Done — deleted 2 old spin attempt(s) and 1 old daily bucket(s).');
+
+    // Pressing it again finds nothing left to delete, which shows the first
+    // run really removed them (and kept today's records).
+    status.textContent = '';
+    button.click();
+    assert.equal(await finished(), 'Done — deleted 0 old spin attempt(s) and 0 old daily bucket(s).');
 });
 
 test('society limit editor is disabled if the current society could not be loaded', async t => {

@@ -141,7 +141,7 @@ window.addEventListener("DOMContentLoaded", async () => {
             if (maintenanceStatus) maintenanceStatus.textContent = job === "notices"
                 ? `Done — shifted ${data.shifted} notice(s) across all societies.`
                 : job === "prune-spin-history"
-                    ? `Done — deleted ${data.attemptsDeleted || 0} old spin attempt(s) and ${data.spinStatsDeleted || 0} old daily bucket(s).`
+                    ? `Done — deleted ${data.attempts || 0} old spin attempt(s) and ${data.spinStats || 0} old daily bucket(s).`
                     : `Done — deleted ${data.deleted} expired booking(s) (older than 7 days) across all societies.`;
         } catch (err) {
             console.error("Maintenance job failed:", err);
