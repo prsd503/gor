@@ -315,3 +315,22 @@ test('static allowlist blocks source, credentials, encoded bypasses and traversa
     for(const value of ['/server/index.js','/%73erver/index.js','/.env','/serviceAccountKey.json','/assets/../server/index.js','/assets/%2e%2e/server/index.js','/package.json','/firebase.json']) assert.equal(isPublicPath(value),false,value);
     for(const value of ['/','/admin','/index.html','/api-env.js','/assets/flowers/rose.png']) assert.equal(isPublicPath(value),true,value);
 });
+
+test('with the guard off, the quota page says so and never reports Monitoring as unavailable', () => {
+    let checks = 0;
+    const fetchUsage = async () => { checks++; return { reads: 0, writes: 0, deletes: 0, invocations: 0, egressBytes: 0 }; };
+    const off = createQuotaGuard({ env: {}, action: 'off', source: 'monitoring', logger: silent, fetchUsage });
+    const snap = off.snapshot();
+    assert.equal(snap.status, 'off');
+    assert.equal(snap.draining, false);
+    assert.equal(snap.monitoringUnavailable, false);
+    assert.match(snap.note, /quota guard is off/);
+    assert.equal(checks, 0);
+
+    // Stop mode keeps its old report: no Monitoring answer yet means paused.
+    const stop = createQuotaGuard({ env: {}, action: 'stop', source: 'monitoring', logger: silent, fetchUsage });
+    assert.equal(stop.snapshot().status, 'stopped');
+    assert.equal(stop.snapshot().note, undefined);
+    off.close();
+    stop.close();
+});

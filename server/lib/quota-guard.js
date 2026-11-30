@@ -146,10 +146,15 @@ function createQuotaGuard(options = {}) {
         const clock = now();
         const effective = effectiveUsage();
         const verdict = evaluate({ usage: effective, limits, now: clock });
-        const monitoringUnavailable = source === 'monitoring' && (!remote || Boolean(monitoringError));
+        const off = action === 'off';
+        // With the guard off, Monitoring is never asked, so it is not "unavailable".
+        const monitoringUnavailable = !off && source === 'monitoring' && (!remote || Boolean(monitoringError));
         const draining = action === 'stop' && (verdict.level === 'stop' || manualDrain || monitoringUnavailable);
         return {
-            status: draining ? 'stopped' : verdict.level,
+            status: off ? 'off' : (draining ? 'stopped' : verdict.level),
+            note: off
+                ? 'The quota guard is off: the API is never paused automatically and makes no Monitoring calls. These counts cover this server instance only; see Firebase console > Firestore > Usage for real totals.'
+                : undefined,
             level: verdict.level,
             action,
             source,

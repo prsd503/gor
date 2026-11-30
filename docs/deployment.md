@@ -14,7 +14,8 @@ The existing Express API now runs either as a Firebase **second-generation Cloud
 
 - Cloud: `server/firebase.js` exports only the HTTP `api` function. The Firebase pilot disables cron and blocks private routes and all writes.
 - MacBook: `npm run start:local` runs the backend with a local JSON database and dev login, **without initializing the Firebase Admin SDK**.
-- Guard: application requests return HTTP **503** at/above 80% of a tracked allowance, before App Check, authentication or route database work. Health/quota diagnostics remain available. Scheduled maintenance also skips work while draining.
+- Stop/start: done in the Google Cloud console (Cloud Run → `api` → Scaling), not from the app. See [Stopping and starting the API](#stopping-and-starting-the-api-google-cloud-console).
+- Guard (optional, **off in production**): with `QUOTA_ACTION=stop`, application requests return HTTP **503** at/above 80% of a tracked allowance, before App Check, authentication or route database work. Health/quota diagnostics remain available. Scheduled maintenance also skips work while draining. With `QUOTA_ACTION=off` (the production default) nothing is paused automatically and Monitoring is never called; watch usage in Firebase console → Firestore → Usage.
 - Browser: `api-config.js` switches to a **preconfigured, trusted** fallback after an explicit drain. GET/HEAD also fail over on network errors or 502/503/504. Writes are **not** retried on ambiguous network/server errors, to avoid duplicate commits.
 
 ## Important: this is not a guaranteed $0 billing cap
@@ -66,12 +67,14 @@ DATA_BACKEND=firestore
 AUTH_MODE=firebase
 APP_CHECK_MODE=monitor
 SERVE_STATIC=0
-QUOTA_ACTION=stop
+QUOTA_ACTION=off
 QUOTA_SOURCE=monitoring
 QUOTA_THRESHOLD=0.8
 QUOTA_FALLBACK_URLS=
 ALLOWED_ORIGINS=https://finder-owl.web.app,https://finder-owl.firebaseapp.com
 ```
+
+- `QUOTA_ACTION` is `off` (never pause automatically; no Monitoring calls), `stop` (pause at `QUOTA_THRESHOLD` of the free tier) or `monitor` (report only). The deploy preflight accepts only these three.
 
 - `JWT_SECRET` must be at least 32 random characters. Use the same secret on an intentionally compatible fallback if it must accept existing backend JWTs.
 - `APP_CHECK_MODE=monitor` preserves rollout compatibility. Switch to `enforce` once clients send valid tokens; see [app-check.md](app-check.md). Do not weaken Auth/App Check on an Internet-facing fallback.
@@ -80,9 +83,9 @@ ALLOWED_ORIGINS=https://finder-owl.web.app,https://finder-owl.firebaseapp.com
 - `OWL_FIREBASE_PROJECT_ID` avoids the Firebase CLI's reserved `FIREBASE_*` dotenv prefix. On Cloud Functions the runtime project is also autodetected.
 - Cloud Functions uses its runtime service account (ADC). **Do not upload a service-account private key.** Never set `DATA_BACKEND=local` on Functions: its filesystem is ephemeral and not shared.
 
-### Monitoring access is required
+### Monitoring access (only for `QUOTA_ACTION=stop` or `monitor`)
 
-Enable `monitoring.googleapis.com` in the project's Google Cloud API Library. Grant **Monitoring Viewer (`roles/monitoring.viewer`)** to the actual runtime service account of the **API function** in IAM. Functions v2 normally uses the Compute Engine default service account, not necessarily `PROJECT@appspot.gserviceaccount.com`. Check the deployed function's Runtime settings instead of guessing the email.
+With the guard off, the API never calls Monitoring and needs no Monitoring permission. To turn the guard on, enable `monitoring.googleapis.com` in the project's Google Cloud API Library. Grant **Monitoring Viewer (`roles/monitoring.viewer`)** to the actual runtime service account of the **API function** in IAM. Functions v2 normally uses the Compute Engine default service account, not necessarily `PROJECT@appspot.gserviceaccount.com`. Check the deployed function's Runtime settings instead of guessing the email.
 
 If using Google Cloud CLI, the command format is:
 
@@ -104,7 +107,7 @@ The retired `noticeRollover` Function from an older release is **not** in this r
 
 Run `migrate-society` once per society after deploying: it stamps `societyId` (and `flatLower` on vehicles) onto legacy records and then lets every society-scoped read use a single query instead of three. Until it runs, the old behaviour is preserved exactly. See [firebase-cost-reduction.md](firebase-cost-reduction.md) §18. A dedicated runtime service account and exact allowed origins are required; follow the linked API-only guide before deployment. Image/build/storage costs remain outside the guard.
 
-**When Monitoring fails or permissions are missing, stop mode fails closed:** the API returns a drain response with `code: "quota-monitoring-unavailable"`, rather than trusting one new instance's zero counters. On cold start, the first protected request waits for the check. Checks are shared within an instance for `QUOTA_REFRESH_MS` (default 300 seconds), not across instances. Do not switch production to `QUOTA_SOURCE=local` to bypass a permissions problem.
+**With `QUOTA_ACTION=stop`, when Monitoring fails or permissions are missing, stop mode fails closed:** the API returns a drain response with `code: "quota-monitoring-unavailable"`, rather than trusting one new instance's zero counters. On cold start, the first protected request waits for the check. Checks are shared within an instance for `QUOTA_REFRESH_MS` (default 300 seconds), not across instances. Do not switch production to `QUOTA_SOURCE=local` to bypass a permissions problem.
 
 Verify after deployment:
 
@@ -156,7 +159,21 @@ At the threshold:
 
 The response is HTTP 503 with `X-Owl-Drain: 1`, `Retry-After: 3600` and CORS-exposed diagnostic headers. The frontend uses its configured trusted fallback list, honors the cooldown, and periodically tries the primary again. Daily counters roll at Pacific midnight; monthly counters use UTC month boundaries. If all bases fail, the error/503 is surfaced. Browser failover is per client, not a global DNS/function shutdown. Calls outside this frontend are not redirected automatically.
 
-`QUOTA_ACTION=monitor` logs/reports usage without blocking; `off` disables blocking. Neither protects the allowance. Local development defaults to `off` because it uses no Firebase data services.
+`QUOTA_ACTION=monitor` logs/reports usage without blocking; `off` disables blocking and Monitoring calls entirely (`/api/quota` then answers `"status": "off"`, and its counts cover one server instance only). Neither protects the allowance. Production uses `off` and watches usage in Firebase console → Firestore → Usage, with a billing budget alert as the safety net. Local development defaults to `off` because it uses no Firebase data services.
+
+## Stopping and starting the API (Google Cloud console)
+
+The app has no stop switch of its own. To take the API offline, disable the `api` service in the [Google Cloud console](https://console.cloud.google.com/run) (project `finder-owl`, region `us-central1`). Nothing is deleted, and starting it again is one setting.
+
+- **Stop:** Cloud Run → Services → `api` → **Scaling** tab → **Manual scaling** with **Number of instances** `0` → **View diff & redeploy** → **Deploy changes**. Requests already running finish; every new request gets a "Service unavailable" (or "Service disabled") error from Google.
+- **Start:** the same tab → **Auto scaling** with **Minimum number of instances** `0` and **Maximum number of instances** `2` → **View diff & redeploy** → **Deploy changes**. Then check `https://api.owlwatcher.tech/api/health`.
+
+While it is stopped, nobody can use the website or the Android app, master admins included: the admin login says "Could not check whether this email is an admin…" because it asks the API for the role before signing in, and other pages show their ordinary connection errors. No instance runs, so there is no CPU or memory cost. It can only be started again from the console.
+
+- **"Creating revision: Failed … Image '…/gcf-artifacts/…api:version_1' not found"** is expected once the Artifact Registry cleanup policy chosen during setup has deleted the build image. The console then cannot build a new revision, but the running revision is unaffected and scaling is a service setting that applies without one: check that **Updating service** says **Completed**. The next `npm run deploy:full` builds a fresh image and clears the error. Change memory, CPU or environment variables only through a deploy, never in the console.
+- Start the API before running `npm run deploy:full`: a deploy may not undo a stop.
+- Keep **Minimum** at `0`: one always-on instance costs about $8 a month at 1 vCPU / 256 MiB, even with no traffic. Keep **Maximum** at `2`, matching `MAX_INSTANCES` (the deploy preflight accepts 1–2); Cloud Run applies the lower of this and the deployed limit.
+- Do not delete the function to stop it: starting again would need a full deploy, and the `api.owlwatcher.tech` custom domain is attached to it.
 
 ## Verification
 

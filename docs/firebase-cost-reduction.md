@@ -344,7 +344,8 @@ These can bill you while all five tracked meters look healthy:
   `[auth]` warnings, `[quota]` lines, `console.error` in most handlers). Log
   ingestion is billed beyond the free allotment; drop or sample the per-request
   `console.log` in production.
-- **Cloud Monitoring API** — a check is **5 calls, one per metric**, at most
+- **Cloud Monitoring API** — none while the guard is off (`QUOTA_ACTION=off`,
+  the production setting). With the guard on, a check is **5 calls, one per metric**, at most
   once per `QUOTA_REFRESH_MS` (5 min) per instance, and the request that
   triggers it waits for it. Each call asks for one total: a single alignment
   period spanning the whole window (`ALIGN_SUM` + `REDUCE_SUM`), so Monitoring
@@ -444,7 +445,7 @@ npm run quota:status -- https://api.owlwatcher.tech/api
 
 Every item above is implemented on the current branch, in the same Firebase
 Cloud Function deployment (no architecture change). Behaviour is unchanged:
-`npm test` is 395 tests: 394 pass, 1 skipped, after `npm ci` in both the root
+`npm test` is 397 tests: 396 pass, 1 skipped, after `npm ci` in both the root
 and `server/` (without `server/node_modules`, `tests/dependency-smoke.test.js`
 fails; it is an environment check, not a product test).
 `npm run check` is clean. `tests/cost-reduction.test.js`
@@ -514,7 +515,8 @@ to the public `GET /api/societies` (it is a separate collection).
 | --- | --- | --- |
 | `READ_CACHE_TTL_MS` | `60000` | Writes invalidate the collection, so this is a cache of unchanged data. `0` disables it (tests use that). |
 | `LEGACY_QUERY_CACHE_MS` (constant) | `300000` | The name-field fallback queries of an un-migrated society are pure fallbacks, so they are cached for five minutes; running the migration makes them unnecessary entirely. |
-| `QUOTA_REFRESH_MS` | `300000` | At most one check per instance per 5 min instead of per 1 min; each check is 5 single-point Monitoring calls. |
+| `QUOTA_ACTION` | `off` | The 80% guard is off in production: no Monitoring calls and no automatic pause. Usage is watched in Firebase console → Firestore → Usage. `stop` turns the guard back on. |
+| `QUOTA_REFRESH_MS` | `300000` | Only with the guard on: at most one check per instance per 5 min instead of per 1 min; each check is 5 single-point Monitoring calls. |
 | Function `timeoutSeconds` | `30` | Was 60. |
 | CORS `maxAge` | `86400` | Browsers cache each preflight up to this long (Chrome caps it at 2 h). Public reads no longer need one at all (below). |
 | Ads `Cache-Control` | `private, max-age=300` | Constant `ADS_CACHE_CONTROL` in `server/index.js`. |
