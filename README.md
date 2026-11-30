@@ -11,14 +11,17 @@
   <http://localhost:3000/local-test.html>. Credentials are generated in `.env.local`.
 - [MacBook setup and testing guide](docs/macbook-testing.md)
 - [GitHub Pages → MacBook HTTPS preview and security checklist](docs/github-pages-macbook.md)
-- [Firebase deployment, 80% quota guard, optional failover and migration guide](docs/deployment.md)
+- [Firebase deployment, stopping and starting the API, optional 80% quota guard and failover, and migration guide](docs/deployment.md)
 - [Reducing Firebase cost: audit and action plan](docs/firebase-cost-reduction.md) —
   where the free allowance actually goes, and the cheapest fixes first
 
-The guard pauses application work at 80% of a tracked usage budget. Firebase
-Cloud Functions requires Blaze; delayed metrics and rejected-request invocations
-mean this is **not a guaranteed zero-cost billing cap**. Local JSON test data is
-independent of Firestore, not an automatically synchronized replica.
+The 80% quota guard is **off** in production (`QUOTA_ACTION=off`): usage is
+watched in the Firebase console instead, and nothing in the app pauses the API.
+To take the API offline, stop it in the Google Cloud console (Cloud Run → `api`
+→ Scaling) and start it again there; see the deployment guide. Firebase Cloud
+Functions requires Blaze, so set a billing budget alert; the optional guard is
+not a billing cap. Local JSON test data is independent of Firestore, not an
+automatically synchronized replica.
 
 ## Optional mobile update popup
 
