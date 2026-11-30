@@ -87,7 +87,8 @@ test('a resident\'s home-page reads reach the network as simple requests, with n
 
     window.document.getElementById('societyInput').value = 'Aangan';
     window.document.getElementById('verifyBtn').click();
-    const dashboard = ['/api/societies/Aangan/active-guard', '/api/ads/local/Aangan', '/api/notices/Aangan'];
+    // Named by the id /societies/verify returned, not the display name.
+    const dashboard = ['/api/societies/aangan/active-guard', '/api/ads/local/aangan', '/api/notices/aangan'];
     for (let waited = 0; waited < 2000 && !dashboard.every(p => sent.some(call => call.path === p)); waited += 15) await delay();
     window.document.getElementById('vehicleInput').value = 'GJ01AB1234';
     window.document.getElementById('searchBtn').click();

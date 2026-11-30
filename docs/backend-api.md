@@ -209,6 +209,54 @@ first record it finds. The admin portal shows the server's message instead of
   email is the document ID: a guard up to 5 seconds, an admin up to a minute.
   Under any other document ID, either can take up to 10 minutes.
 
+## Home page and society screen (index.html)
+
+```
+GET /api/config                                    team phone
+GET /api/ads/global                                ads on the search screen
+GET /api/societies/verify?name=<typed name>        → { id, name, flatList, ... } or 404
+GET /api/societies/<id>/active-guard               guard on duty
+GET /api/ads/local/<id>                            the society's ads
+GET /api/notices/<id>                              today's notice, or 404 when there is none
+GET /api/vehicles?societyId=<id>&vehicleNumber=<plate>
+```
+
+- Opening the page asks only for `/config` and `/ads/global` (the screen for a
+  saved session skips `/ads/global`).
+- The page keeps the `id` that `/societies/verify` returns (`savedSocietyId`;
+  the name stays in `savedSocietyName`) and names the society by it in every
+  later request, so each one reads that one document. `facility.html` reads the
+  same key, and the notice link carries the id. `entry.html` shows its
+  `societyId` parameter as the society's name, so that link still gets the name.
+- Every route still accepts a display name or alias: older copies of the page
+  (the Android app until it is rebuilt, a session saved by the old page) and
+  `entry.html` send names. A name no longer costs a read of every society on
+  each request: the server keeps an index of names to ids, built from one read
+  of `societies` and reused for an hour, and then reads the society by id. A
+  name it does not know (a society added or renamed by hand in the Firebase
+  console) rebuilds the index at most once a minute, so such a society can be
+  searched for within a minute, as before.
+- A failed guard request is not sent again by name.
+- `/ads/local/<id>` looks for the society's ads document in the order it always
+  did: the lower-case identifier as a document id, then a document whose id
+  matches it ignoring case (documents written by `greet.html` keep the display
+  casing, such as `ads/Aangan`), then the society's other names, so a document
+  keyed by its name is found from its id as well.
+
+How fresh each answer is (all on top of the browser's own cache, where set):
+
+| Answer | Server keeps it | Browser keeps it |
+| --- | --- | --- |
+| Team phone (`/config`) | 10 min; the master portal's change shows at once on the server that saved it | 60 s |
+| Search-screen ads (`/ads/global`, edited only in the console) | 5 min | 5 min |
+| App version policy (`/app-version`) | 10 min | 10 min |
+| Society, guard on duty, a society's notice and ads document | 1 min; the API's own writes show at once | not cached (ads: 5 min) |
+| "This society has no ads document", the index of ad document ids for an id it does not know | 10 min (a new ads document can take that long to appear) | |
+| "No notice under an older name or field" (only made by hand in the console) | 1 hour, or until the API writes a notice | |
+
+"The API's own writes show at once" holds on the server that made the write;
+with a second server running, that one catches up within the times above.
+
 ## Resident vehicle entry (entry.html)
 
 ```

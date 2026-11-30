@@ -99,6 +99,28 @@ function createDbLayer(rawDb, options = {}) {
         return value;
     }
 
+    /* Identical cacheable reads that overlap share one Firestore call. A page
+     * that sends several requests at once (the resident screen asks for the
+     * guard on duty, the notice and the ads together) would otherwise read the
+     * same society document once per request, because nothing is cached until
+     * the first answer arrives. A read joins only one that started after the
+     * last write to its collection, so a write is never masked. Only the read
+     * that went to Firestore stores the result: the others behave exactly as
+     * if they had found it in the cache. */
+    const inflight = new Map();
+    async function sharedRead(name, key, read) {
+        const version = versionOf(name);
+        const running = inflight.get(key);
+        if (running && running.version === version) return { snapshot: await running.promise, owner: false, version };
+        const entry = { version, promise: Promise.resolve().then(read).then(countRead) };
+        inflight.set(key, entry);
+        try {
+            return { snapshot: await entry.promise, owner: true, version };
+        } finally {
+            if (inflight.get(key) === entry) inflight.delete(key);
+        }
+    }
+
     /* Aggregate queries are billed per 1,000 index entries (minimum one read). */
     function billAggregate(count) {
         const documents = Number(count);
@@ -124,16 +146,15 @@ function createDbLayer(rawDb, options = {}) {
             async get(getOptions = {}) {
                 const fresh = Boolean(getOptions && getOptions.fresh);
                 const ttl = ttlFor(getOptions && getOptions.ttlMs);
-                if (!fresh && ttl > 0) {
-                    const cached = cacheGet(key);
-                    if (cached) return cached;
-                }
-                const version = versionOf(name);
-                const snapshot = countRead(await rawRef.get());
+                // With the cache switched off every read goes to the database.
+                if (fresh || ttl <= 0 || ttlMs === 0) return countRead(await rawRef.get());
+                const cached = cacheGet(key);
+                if (cached) return cached;
+                const { snapshot, owner, version } = await sharedRead(name, key, () => rawRef.get());
                 const storeTtl = getOptions && getOptions.missTtlMs !== undefined && !snapshot.exists
                     ? ttlFor(getOptions.missTtlMs)
                     : ttl;
-                if (!fresh && ttl > 0) cacheWith(name, key, snapshot, version, storeTtl);
+                if (owner) cacheWith(name, key, snapshot, version, storeTtl);
                 return snapshot;
             },
             async set(value, setOptions) {
@@ -194,14 +215,12 @@ function createDbLayer(rawDb, options = {}) {
             async get(getOptions = {}) {
                 const fresh = Boolean(getOptions && getOptions.fresh);
                 const ttl = ttlFor(getOptions && getOptions.ttlMs);
+                if (fresh || ttl <= 0 || ttlMs === 0) return countRead(await buildRawQuery(name, descriptor).get());
                 const cacheKey = `c:${name}:${JSON.stringify(descriptor)}`;
-                if (!fresh && ttl > 0) {
-                    const cached = cacheGet(cacheKey);
-                    if (cached) return cached;
-                }
-                const version = versionOf(name);
-                const snapshot = countRead(await buildRawQuery(name, descriptor).get());
-                if (!fresh && ttl > 0) cacheWith(name, cacheKey, snapshot, version, ttl);
+                const cached = cacheGet(cacheKey);
+                if (cached) return cached;
+                const { snapshot, owner, version } = await sharedRead(name, cacheKey, () => buildRawQuery(name, descriptor).get());
+                if (owner) cacheWith(name, cacheKey, snapshot, version, ttl);
                 return snapshot;
             },
             /* count()/sum() are billed per 1,000 matched index entries. Use them
@@ -340,7 +359,9 @@ function createDbLayer(rawDb, options = {}) {
         // collection; null while caching is off. Lets a caller keep a derived
         // result, such as the legacy staff-record index in authorization.js,
         // exactly as long as the data under it is unchanged.
-        collectionVersion: name => (ttlMs === 0 ? null : versionOf(name))
+        collectionVersion: name => (ttlMs === 0 ? null : versionOf(name)),
+        // How long an ordinary read is reused (0 = caching off).
+        cacheTtlMs: ttlMs
     };
 
     return {

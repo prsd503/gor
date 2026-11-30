@@ -34,6 +34,17 @@ const STAFF_INDEX_CACHE_MS = 10 * 60 * 1000;
 // admin through the portal clears this at once.
 const ADMIN_MISS_CACHE_MS = 60000;
 
+// A society named by its display name (or an alias) instead of its document
+// id. One read of the `societies` collection builds an index of names to ids,
+// reused for an hour; the society itself is then read by id, and must still
+// answer to the name, so its data is exactly as fresh as an id lookup. A name
+// the index does not know, or that no longer matches, rebuilds the index at
+// most once a minute, so a society added or renamed in the Firebase console is
+// found within a minute, as before. (Only a name that a second society takes
+// on by hand keeps pointing at the first one until the hour is up.)
+const SOCIETY_NAMES_CACHE_MS = 60 * 60 * 1000;
+const SOCIETY_NAMES_REBUILD_MS = 60000;
+
 function createAuthorization(options) {
     const db = options.db;
     const authMode = options.authMode || 'firebase';
@@ -44,6 +55,13 @@ function createAuthorization(options) {
         : (membershipTtlMs > 0 ? ADMIN_MISS_CACHE_MS : 0);
     const now = typeof options.now === 'function' ? options.now : () => Date.now();
     if (!db) throw new Error('createAuthorization requires a database handle.');
+    const societyNamesOption = options.societyNamesTtlMs !== undefined ? options.societyNamesTtlMs : SOCIETY_NAMES_CACHE_MS;
+    // The name index is kept only while the read cache is on (as the staff
+    // index); with it off, every lookup reads afresh, as before.
+    const societiesVersion = () => (typeof db.collectionVersion === 'function' ? db.collectionVersion('societies') : null);
+    const societyNamesTtl = () => (typeof db.collectionVersion === 'function' && societiesVersion() === null
+        ? 0
+        : societyNamesOption);
 
     // The direct, lowercase-email read of one staff record.
     function directRecord(collectionName, email) {
@@ -83,25 +101,78 @@ function createAuthorization(options) {
         return matches;
     }
 
+    // See SOCIETY_NAMES_CACHE_MS. Name (normalised) -> ids of the societies
+    // that answer to it; more than one id means the name is ambiguous.
+    let societyNames = null;
+    async function societyNameIndex(rebuild) {
+        const ttl = societyNamesTtl();
+        const age = societyNames ? now() - societyNames.builtAt : Infinity;
+        if (societyNames && !rebuild && age < ttl) return { index: societyNames, built: false };
+        const version = societiesVersion();
+        const snapshot = await db.collection('societies').get();
+        const byName = new Map();
+        const docs = new Map();
+        snapshot.docs.forEach(doc => {
+            docs.set(doc.id, doc);
+            const data = doc.data() || {};
+            for (const alias of [doc.id, data.name, ...strings(data.legacyNames), ...strings(data.aliases)]) {
+                const key = normalize(alias);
+                if (!key) continue;
+                if (!byName.has(key)) byName.set(key, new Set());
+                byName.get(key).add(doc.id);
+            }
+        });
+        const index = { builtAt: now(), version, byName, docs };
+        societyNames = ttl > 0 ? index : null;
+        return { index, built: true };
+    }
+
+    // The societies read to build the index stand in for reads by id exactly
+    // as long as that collection read would itself have come from the cache:
+    // within the data layer's cache time, and only until the API writes to
+    // `societies` (a guard taking a shift, say). The lookup that built the
+    // index uses them in any case, as the old full-collection match did.
+    function indexedSocietyDocs(index, built) {
+        if (built) return index.docs;
+        const cacheMs = typeof db.cacheTtlMs === 'number' ? db.cacheTtlMs : 0;
+        if (index.version === null || index.version !== societiesVersion()) return null;
+        return now() - index.builtAt < cacheMs ? index.docs : null;
+    }
+
     async function resolveSociety(identifier) {
         const target = normalize(identifier);
         if (!target || target.length > 160 || target.includes('/')) return null;
 
         try {
-            const direct = await db.collection('societies').doc(String(identifier).trim()).get();
+            // A name is usually not a document id, so "no such document" is
+            // remembered as long as the name index; a write to `societies`
+            // through the API forgets it, and the index finds new ids anyway.
+            const missTtlMs = societyNamesTtl();
+            const direct = await db.collection('societies').doc(String(identifier).trim()).get(
+                missTtlMs > 0 ? { missTtlMs } : undefined);
             if (direct.exists) return societyResult(direct.id, direct.data());
         } catch (_) {
             // A legacy display-name identifier is not a valid document path.
         }
 
-        const snapshot = await db.collection('societies').get();
-        const matches = snapshot.docs.filter(doc => {
-            const data = doc.data() || {};
-            const aliases = [doc.id, data.name, ...strings(data.legacyNames), ...strings(data.aliases)];
-            return aliases.some(alias => normalize(alias) === target);
-        });
-        if (matches.length !== 1) return null;
-        return societyResult(matches[0].id, matches[0].data());
+        const fromIndex = async ({ index, built }) => {
+            const ids = index.byName.get(target);
+            if (!ids || ids.size !== 1) return null; // unknown, or ambiguous (fails closed)
+            const [id] = ids;
+            const docs = indexedSocietyDocs(index, built);
+            if (docs) return societyResult(id, docs.get(id).data());
+            const doc = await db.collection('societies').doc(id).get();
+            if (!doc.exists) return null;
+            const society = societyResult(doc.id, doc.data());
+            // The index can be older than the document: the name must still match.
+            return society.aliases.some(alias => normalize(alias) === target) ? society : null;
+        };
+        const first = await societyNameIndex(false);
+        const found = await fromIndex(first);
+        // A just-built index is final; an older one is rebuilt at most once a
+        // minute when it does not know the name (new or renamed society).
+        if (found || first.built || now() - first.index.builtAt < SOCIETY_NAMES_REBUILD_MS) return found;
+        return fromIndex(await societyNameIndex(true));
     }
 
     function societyResult(id, rawData) {

@@ -468,10 +468,23 @@ async function readSocietyScoped(collectionName, society, options = {}) {
 /* `notices` and `facilities` are written keyed by the society id, so that one
  * document answers the request. The legacy lookups run only when it is missing:
  * the id-shaped keys first, then the name fields only if those found nothing -
- * a society that simply has no notice must not cost four reads. */
+ * a society that simply has no notice must not cost four reads.
+ *
+ * The API never creates a legacy-shaped document, so "this society has none"
+ * is remembered for an hour, or until the API writes to the collection (only a
+ * legacy document made by hand in the console waits for the hour). A society
+ * with no notice then costs one read a minute - the id-keyed document, which
+ * is what a newly posted notice creates - instead of five or six. */
+const LEGACY_DOCUMENT_MISS_MS = 60 * 60 * 1000;
+const legacyDocumentMisses = new Map();
+
 async function readSocietyDocument(collectionName, society) {
     const primary = await db.collection(collectionName).doc(society.id).get();
     if (primary.exists && recordMatchesSociety(primary.data() || {}, primary.id, society)) return primary;
+    const missKey = `${collectionName}/${society.id}`;
+    const version = db.collectionVersion(collectionName);
+    const miss = legacyDocumentMisses.get(missKey);
+    if (miss && version !== null && miss.version === version && Date.now() - miss.at < LEGACY_DOCUMENT_MISS_MS) return null;
     // Legacy documents were often keyed by the society's display name.
     for (const key of [...new Set([society.name, ...society.aliases])].slice(0, 4)) {
         if (!key || key === society.id) continue;
@@ -479,7 +492,11 @@ async function readSocietyDocument(collectionName, society) {
         if (doc.exists && recordMatchesSociety(doc.data() || {}, doc.id, society)) return doc;
     }
     const named = await readSocietyScoped(collectionName, society, { flagKey: 'legacyDocumentsMigrated' });
-    return named.length ? named[0] : null;
+    if (named.length) return named[0];
+    // Keyed by real society ids only, so the map stays as small as the list
+    // of societies. Not kept while the read cache is off.
+    if (version !== null) legacyDocumentMisses.set(missKey, { version, at: Date.now() });
+    return null;
 }
 
 async function collectVehicleSnapshots(snapshots, society) {
@@ -812,7 +829,8 @@ async function backfillSpinStatsSocietyIds(society) {
 // This lets the update popup work even when native attestation is still misconfigured.
 app.get('/api/app-version', async (req, res) => {
     try {
-        const snap = await db.collection('app_config').doc('appVersion').get();
+        // Same ten minutes as the browser's max-age below.
+        const snap = await db.collection('app_config').doc('appVersion').get({ ttlMs: 600000 });
         if (!snap.exists) return res.status(404).json({ error: 'Version policy not configured.' });
         const payload = buildVersionResponse(snap.data(), req.query);
         // A release policy changes on the order of weeks; a long browser and
@@ -904,9 +922,14 @@ app.post('/api/gift-codes', requireMaster, async (req, res) => {
     }
 });
 
+/* Read on every home page open. The team phone changes rarely: the master
+ * portal's update clears this cache at once on the server that saved it, and
+ * any other server (there are at most two) picks it up within ten minutes. */
+const CONFIG_CACHE_MS = 10 * 60 * 1000;
+
 app.get('/api/config', async (req, res) => {
     try {
-        const doc = await db.collection('configs').doc('owlwatcher').get();
+        const doc = await db.collection('configs').doc('owlwatcher').get({ ttlMs: CONFIG_CACHE_MS });
         if (!doc.exists) return res.status(404).json({ error: 'Config not found' });
         const data = doc.data() || {};
         return res.set('Cache-Control', 'public, max-age=60').json({ teamPhone: data.teamPhone || null });
@@ -918,35 +941,100 @@ app.get('/api/config', async (req, res) => {
  * billed request) again. "private" keeps shared caches out, since each response
  * carries a CORS header naming one site. Errors and 404s are never cached. */
 const ADS_CACHE_CONTROL = 'private, max-age=300';
+// The home page's other read. `ads/global` is edited only by hand in the
+// Firebase console, so the server keeps it as long as browsers do.
+const GLOBAL_ADS_CACHE_MS = 5 * 60 * 1000;
 
 app.get('/api/ads/global', async (req, res) => {
     try {
-        const snap = await db.collection('ads').doc('global').get();
+        const snap = await db.collection('ads').doc('global').get({ ttlMs: GLOBAL_ADS_CACHE_MS });
         const data = snap.exists ? snap.data() : {};
         const items = data.items || data.ads || [];
         res.set('Cache-Control', ADS_CACHE_CONTROL).json(Array.isArray(items) ? items : []);
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-/* Ads are stored one document per society, keyed by the society id. A resident
- * page load only needs its own document, so read that first and scan only for a
- * legacy mixed-case id. The result is cached for a minute: ads change rarely and
- * this route is hit by every page open. */
-async function findAdsDocument(requestedId) {
-    const direct = await db.collection('ads').doc(requestedId).get({ ttlMs: 60000 });
-    if (direct.exists) return direct;
+/* Ads are stored one document per society, keyed by the society id - except
+ * documents written by older pages, which keep the society's display casing
+ * ("Aangan"). The lookup keeps the order it always had - the lower-case id as
+ * a document id, then any document whose id matches it ignoring case - and
+ * then tries the society's other names, so a document keyed by the society's
+ * name is found when the page sends its id (and the other way round).
+ *
+ * The case-insensitive step uses an index of the collection's document ids
+ * (one read of the collection). A matched document is always read by id with
+ * the usual one-minute cache, so its content is as fresh as before, and the
+ * index itself is kept for an hour (or until the API writes an ad). An id the
+ * index does not know - a society with no ads, or a document added since -
+ * rebuilds it at most once every ten minutes, and "no such document" for the
+ * direct read is kept for the same ten minutes. Before, a society with no ads,
+ * or with a mixed-case document, read the whole `ads` collection every minute.
+ * Ads are written outside the API (greet.html, the console), so a brand-new
+ * document can take up to ten minutes to appear - ads are not urgent. */
+const ADS_INDEX_CACHE_MS = 60 * 60 * 1000;
+const ADS_LOOKUP_CACHE_MS = 10 * 60 * 1000;
+let adsIdIndex = null;
+
+function isPlainDocumentId(id) {
+    return id.length > 0 && id.length <= 400 && !id.includes('/') && id !== '.' && id !== '..' && !/^__.*__$/.test(id);
+}
+
+async function adsDocumentIds(rebuild) {
+    const version = db.collectionVersion('ads');
+    if (adsIdIndex && !rebuild && adsIdIndex.version === version && Date.now() - adsIdIndex.builtAt < ADS_INDEX_CACHE_MS) {
+        return { index: adsIdIndex, docs: null };
+    }
     const snapshot = await db.collection('ads').get({ ttlMs: 60000 });
-    let matchedDoc = null;
+    const byLower = new Map();
+    const docs = new Map();
     snapshot.forEach(doc => {
-        if (!matchedDoc && doc.id.trim().toLowerCase() === requestedId) matchedDoc = doc;
+        docs.set(doc.id, doc);
+        const key = doc.id.trim().toLowerCase();
+        if (!byLower.has(key)) byLower.set(key, doc.id);
     });
-    return matchedDoc;
+    const index = { version, builtAt: Date.now(), byLower };
+    // Kept only while the read cache is on; `docs` goes only to this caller.
+    adsIdIndex = version === null ? null : index;
+    return { index, docs };
+}
+
+async function adsDocumentIn({ index, docs }, keys) {
+    for (const key of keys) {
+        const id = index.byLower.get(key);
+        if (!id) continue;
+        if (docs) return docs.get(id) || null;
+        const doc = await db.collection('ads').doc(id).get({ ttlMs: 60000 });
+        if (doc.exists) return doc;
+    }
+    return null;
+}
+
+async function adsDocumentMatching(keys) {
+    const first = await adsDocumentIds(false);
+    const found = await adsDocumentIn(first, keys);
+    if (found || first.docs || Date.now() - first.index.builtAt < ADS_LOOKUP_CACHE_MS) return found;
+    return adsDocumentIn(await adsDocumentIds(true), keys);
+}
+
+/* `bySociety`: the identifier names a society (the resident screen sends its
+ * id; older pages and greet.html send its name). */
+async function findAdsDocument(requested, { bySociety = false } = {}) {
+    const lower = String(requested == null ? '' : requested).trim().toLowerCase();
+    if (!isPlainDocumentId(lower)) return null;
+    const direct = await db.collection('ads').doc(lower).get({ ttlMs: 60000, missTtlMs: ADS_LOOKUP_CACHE_MS });
+    if (direct.exists) return direct;
+    const matched = await adsDocumentMatching([lower]);
+    if (matched || !bySociety) return matched;
+    // Usually free: the screen's other requests have just read this society.
+    const society = await authorization.resolveSociety(String(requested).trim()).catch(() => null);
+    if (!society) return null;
+    const names = [...new Set(society.aliases.map(alias => alias.trim().toLowerCase()))].filter(key => key && key !== lower);
+    return names.length ? adsDocumentMatching(names) : null;
 }
 
 app.get('/api/ads/local/:deviceId', async (req, res) => {
     try {
-        const requestedId = req.params.deviceId.trim().toLowerCase();
-        const matchedDoc = await findAdsDocument(requestedId);
+        const matchedDoc = await findAdsDocument(req.params.deviceId, { bySociety: true });
         if (!matchedDoc) return res.set('Cache-Control', ADS_CACHE_CONTROL).status(200).json([]);
         const data = matchedDoc.data();
         let items = [];

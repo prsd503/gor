@@ -445,7 +445,7 @@ npm run quota:status -- https://api.owlwatcher.tech/api
 
 Every item above is implemented on the current branch, in the same Firebase
 Cloud Function deployment (no architecture change). Behaviour is unchanged:
-`npm test` is 428 tests: 427 pass, 1 skipped, after `npm ci` in both the root
+`npm test` is 451 tests: 450 pass, 1 skipped, after `npm ci` in both the root
 and `server/` (without `server/node_modules`, `tests/dependency-smoke.test.js`
 fails; it is an environment check, not a product test).
 `npm run check` is clean. `tests/cost-reduction.test.js`
@@ -606,6 +606,59 @@ hand), `tests/guard-session-reads.test.js` (the numbers above, and saving a
 guard with an admin's email), `tests/guard-portal.test.js` (the page's
 requests) and `tests/admin-sections.test.js` (the admin portal shows the
 refusal).
+
+### Follow-up: home page and society screen
+
+Every resident visit goes through `index.html`: the home page, the society
+search, and the society screen with the guard on duty, the society's ads and
+its notice. Most of their cost came from naming the society by its display
+name. Every request did that: the page saved the name in place of the id
+`/societies/verify` returns. Each name lookup missed the direct read and fell
+back to reading **every society**, and the screen's three requests did it
+separately. Ads saved under a mixed-case id (`ads/Aangan`, as `greet.html`
+writes them) or missing altogether read the whole `ads` collection, and a
+society with no notice paid five or six reads for legacy lookups. All of it
+was repeated once the one-minute cache ran out.
+
+| Change | Where |
+| --- | --- |
+| The page keeps the society id from `/societies/verify` and sends it in every later request (`entry.html` still gets the name, which it shows). A failed guard request is no longer repeated by name. | `index.html` |
+| A display name (older pages, the Android app until rebuilt) is looked up in an index of names to ids, built from one read of `societies` and kept for an hour; the society is then read by id and must still answer to the name. An unknown name rebuilds the index at most once a minute. While the collection read behind the index would still be cached, and only until the API writes to `societies`, its copies stand in for reads by id. | `lib/authorization.js`, `lib/db-layer.js` (`cacheTtlMs`) |
+| Identical reads that overlap share one Firestore call (the screen's requests all need the same society). Only cacheable reads are shared, never one that started before a write to its collection, never `fresh` ones or with the cache off. | `lib/db-layer.js` |
+| Ads: same lookup order as before, but the case-insensitive step uses an index of ad document ids (kept an hour; an unknown id rebuilds it at most every 10 minutes), the matched document is read by id, and the society's other names are tried too. | `server/index.js` (`findAdsDocument`) |
+| "This society has no notice under an older name" is remembered for an hour, or until the API writes a notice. The notice document itself keeps the one-minute cache, so a new notice shows within a minute everywhere. | `server/index.js` (`readSocietyDocument`) |
+| `configs/owlwatcher` is kept 10 minutes, `ads/global` 5 and `app_config/appVersion` 10 (they change rarely; the browser already keeps the last two that long). | `server/index.js` |
+
+Measured on the real API with the production 60 s cache. The data is 10
+societies; 5 ads documents, 4 of them under a display name as in production;
+one society with a notice. The workload is 12 visits over 84 minutes (home
+page, society search, society screen, one plate search), each followed by the
+page being opened again 90 s later:
+
+| | Reads |
+| --- | --- |
+| Before | 564 |
+| After, with the old page (names) | 188 |
+| After, with the new page (ids) | **186** |
+
+A warm visit to a society with a notice and ads now costs 3 reads, one per
+document it shows; it was about 8, and opening the page again was 20 to 23.
+Fifteen visits two minutes apart to a society with no ads and no notice cost
+53 reads instead of 325. The home page itself costs 2 reads, then nothing for
+five minutes. Most of the saving is on the server, so it also applies to
+copies of the old page until they are updated. The page change saves a few
+reads more, and the facility calendar gets the id too.
+
+What waits longer than before: a brand-new ads document added outside the API
+can take up to 10 minutes to appear, and a team phone change up to 10 minutes
+on a second server. A notice or guard change through the portals shows at once
+on the server that saved it, and within a minute elsewhere.
+
+Tests: `tests/home-page-reads.test.js` (the page's requests in a DOM, and the
+read budgets above against the real API, including edits by hand in the
+console), `tests/society-lookup-cache.test.js` (the name index on a fake
+clock, and read sharing), `tests/home-society-search.test.js` (updated to the
+id).
 
 ### Verifying after deploy
 
