@@ -137,6 +137,11 @@ change flat are counted as `rejected` with a reason. The response is the report
 the admin portal renders: `{ total, added, updated, repeat, rejected, changes[], errors[] }`.
 Up to 2000 rows per request.
 
+Added and updated vehicles store `flatLower` (the flat name, trimmed and in
+lower case), the key the flat lookups query by. Imports did not write it
+before, so a society whose vehicles were imported after its last
+`migrate-society` run needs one more run (see "Resident vehicle entry" below).
+
 ## Sign-in eligibility (public)
 
 ```
@@ -263,7 +268,7 @@ with a second server running, that one catches up within the times above.
 ```
 GET  /api/societies/verify?name=<id or name>       the society's flats and vehicle limits
 GET  /api/societies/<id or name>/admin-contact     the admin's WhatsApp number
-GET  /api/vehicles?society=<id>&flatNumber=…&deviceId=…
+GET  /api/vehicles?society=<id>&flatNumber=…&deviceId=…   the society's vehicles of that flat
 GET  /api/vehicles?society=<id>&vehicleNumber=…    duplicate check, one per plate
 POST /api/vehicles        { societyId, societyName, flatNumber, residentType, mobileNumber, deviceId, vehicles }
 ```
@@ -282,6 +287,18 @@ and name whichever one the request used.
 
 `GET /api/societies` is no longer used by the website. It stays for older
 copies of the page, such as one inside the Android app until it is rebuilt.
+
+Choosing a flat asks for that society's vehicles of the flat only
+(`societyId == id` and `flatLower == flat`), plus this device's link. It used
+to ask every society for the flat number and drop the others' vehicles
+afterwards. The registration's own check and the admin portal's flat search
+are narrowed the same way. A society not yet migrated still runs its
+older-record query as well, since records without `societyId` cannot be found
+any other way. Vehicles have carried `flatLower` since it was introduced,
+except bulk-imported ones: an import now writes it, and `migrate-society`
+fills in a missing value and corrects an out-of-date one. Run it once more for
+a society whose vehicles were imported after its last run, or the page cannot
+count them against the flat's allowance.
 
 This is a public write: the resident page does not require a bearer token. When
 the host page does have a Firebase session it installs `window.OWL_GET_ID_TOKEN`

@@ -601,24 +601,39 @@ function flatLowerOf(value) {
 }
 
 
+/* The vehicles of one flat in one society. Every record that has `flatLower`
+ * also has `societyId`: the registration, the bulk import and the migration
+ * always write the two together. So asking for both finds exactly the records
+ * the society check used to keep from a `flatLower`-only query, without
+ * reading (and paying for) other societies' vehicles that share the flat
+ * number. Firestore answers two equality filters from its automatic
+ * single-field indexes, so no composite index is needed. */
+function societyFlatQuery(society, flatLowers) {
+    const scoped = db.collection('vehicles').where('societyId', '==', society.id);
+    return flatLowers.length === 1
+        ? scoped.where('flatLower', '==', flatLowers[0])
+        : scoped.where('flatLower', 'in', flatLowers);
+}
+
 /* One query per lookup field. `flatNumber` is matched on the normalised
- * `flatLower` field once the society is migrated (legacy free-text names used to
- * need the whole society read just to compare casing in memory). */
+ * `flatLower` field, within the society, once the society is migrated (legacy
+ * free-text names used to need the whole society read just to compare casing
+ * in memory). */
 async function getVehiclesMatchingField(society, field, values, options = {}) {
     const variants = [...new Set(values.flatMap(value => field === 'deviceId'
         ? [String(value == null ? '' : value).trim()]
         : lookupVariants(value)).filter(Boolean))];
     if (!variants.length) return [];
-    let queryField = field;
-    let lookup = variants;
+    let query;
     if (field === 'flatNumber' && options.migrated) {
-        queryField = 'flatLower';
-        lookup = [...new Set(values.map(flatLowerOf).filter(Boolean))];
-        if (!lookup.length) return [];
+        const flatLowers = [...new Set(values.map(flatLowerOf).filter(Boolean))];
+        if (!flatLowers.length) return [];
+        query = societyFlatQuery(society, flatLowers);
+    } else {
+        query = variants.length === 1
+            ? db.collection('vehicles').where(field, '==', variants[0])
+            : db.collection('vehicles').where(field, 'in', variants);
     }
-    const query = lookup.length === 1
-        ? db.collection('vehicles').where(queryField, '==', lookup[0])
-        : db.collection('vehicles').where(queryField, 'in', lookup);
     const snapshot = await query.get(options.fresh ? { fresh: true } : undefined);
     return collectVehicleSnapshots([snapshot], society);
 }
@@ -631,11 +646,11 @@ async function vehicleLookupMigration(society) {
 }
 
 /* The flat's records plus this device's link - and nothing else. The
- * normalised `flatLower` field answers the flat question in one query for every
- * society, including one that has not been migrated yet (vehicles written by
- * this API have carried the field since this change; the name-variant query
- * below still covers older documents, and only a society whose data predates it
- * in full falls back to the society-wide scan).
+ * normalised `flatLower` field answers the flat question in one query within
+ * the society, for every society, including one that has not been migrated yet
+ * (vehicles written by this API have carried the field since this change; the
+ * name-variant query below still covers older documents, and only a society
+ * whose data predates it in full falls back to the society-wide scan).
  */
 async function readResidentFlatVehicles(society, targetFlat, deviceId) {
     // Only a society with untagged legacy records needs the name-variant query
@@ -666,8 +681,10 @@ async function getVehiclesForRegistration(transaction, society, flatNumber, devi
     const flatVariants = lookupVariants(flatNumber);
     const plateVariants = [...new Set(vehicleNumbers.flatMap(lookupVariants))];
     const queries = [
+        // Only this society's vehicles of the flat: the transaction then neither
+        // reads nor holds other societies' records that share the flat number.
         migrated
-            ? db.collection('vehicles').where('flatLower', '==', flatLowerOf(flatNumber))
+            ? societyFlatQuery(society, [flatLowerOf(flatNumber)])
             : db.collection('vehicles').where('flatNumber', flatVariants.length === 1 ? '==' : 'in', flatVariants),
         ...(deviceId ? [db.collection('vehicles').where('deviceId', '==', deviceId)] : []),
         db.collection('vehicles').where('vehicleNumber', plateVariants.length === 1 ? '==' : 'in', plateVariants)
@@ -2142,8 +2159,11 @@ app.get('/api/contest/spinstats', requireMaster, async (req, res) => {
 const MIGRATED_COLLECTIONS = ['vehicles', 'bookings', 'guards', 'admins'];
 
 /* `pending` for vehicles covers two kinds of record: legacy documents with no
- * `societyId`, and this society's documents that predate `flatLower` (both need
- * a write before the flat-scoped query can be trusted). */
+ * `societyId`, and this society's documents whose `flatLower` is missing or no
+ * longer matches the flat (both need a write before the flat-scoped query can
+ * be trusted). Bulk imports did not write `flatLower` before it was added there,
+ * and an import that moved a vehicle to another flat left the old value, so
+ * running this again repairs such records. */
 async function migrateSocietyLegacyRecords(society) {
     const aliases = new Set(society.aliases.map(normalizeAuthValue).filter(Boolean));
     const updated = {};
@@ -2156,10 +2176,10 @@ async function migrateSocietyLegacyRecords(society) {
         const pending = snapshot.docs.filter(doc => {
             const data = doc.data() || {};
             if (data.societyId) {
-                // Already scoped: only a vehicle still missing its normalised
-                // flat name needs writing.
+                // Already scoped: only a vehicle whose normalised flat name is
+                // missing or out of date needs writing.
                 return collectionName === 'vehicles' && data.societyId === society.id &&
-                    Boolean(data.flatNumber) && data.flatLower === undefined;
+                    Boolean(data.flatNumber) && data.flatLower !== flatLowerOf(data.flatNumber);
             }
             return [data.societyName, data.society].some(value => aliases.has(normalizeAuthValue(value)));
         });

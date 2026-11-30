@@ -27,6 +27,11 @@ function normalize(value) {
     return String(value == null ? '' : value).trim().toLowerCase();
 }
 
+// The `flatLower` key the resident registration and the flat lookups query by
+// (flatLowerOf in server/index.js: trimmed, lower case). Imported vehicles need
+// it too, or a society's flat lookup cannot find them.
+const flatKey = normalize;
+
 function normalizeVehicleType(value) {
     const raw = String(value == null ? '' : value).trim();
     if (/^2\s*-?\s*w(heeler)?$/i.test(raw)) return '2-Wheeler';
@@ -273,7 +278,7 @@ function createVehicleImport(options) {
                         result.push({ row, action: 'rejected', reason: `Society vehicle limit of ${max} reached.` });
                     } else {
                         tx.set(row.ref, {
-                            societyId: society.id, societyName: society.name, flatNumber: row.flat,
+                            societyId: society.id, societyName: society.name, flatNumber: row.flat, flatLower: flatKey(row.flat),
                             residentType: row.residentType || 'Resident', mobileNumber: row.mobileNumber || '',
                             vehicleType: row.vehicleType, vehicleNumber: row.plate, deviceId: null, createdAt: stamp
                         });
@@ -305,6 +310,7 @@ function createVehicleImport(options) {
         }
         await commit(updates.map(row => batch => batch.update(db.collection('vehicles').doc(row.id), {
             ...row.next,
+            flatLower: flatKey(row.next.flatNumber),
             societyId: society.id,
             societyName: society.name,
             updatedAt: stamp

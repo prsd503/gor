@@ -445,7 +445,7 @@ npm run quota:status -- https://api.owlwatcher.tech/api
 
 Every item above is implemented on the current branch, in the same Firebase
 Cloud Function deployment (no architecture change). Behaviour is unchanged:
-`npm test` is 459 tests: 458 pass, 1 skipped, after `npm ci` in both the root
+`npm test` is 465 tests: 464 pass, 1 skipped, after `npm ci` in both the root
 and `server/` (without `server/node_modules`, `tests/dependency-smoke.test.js`
 fails; it is an environment check, not a product test).
 `npm run check` is clean. `tests/cost-reduction.test.js`
@@ -500,7 +500,9 @@ society is explicitly migrated:
 2. The job stamps `societyId` on every legacy vehicle/booking/guard/admin record
    that names the society, adds `flatLower` to its vehicles, and records the fact
    in `societyFlags/{societyId}`. It is idempotent and touches no record that
-   already belongs to another society.
+   already belongs to another society. Running it again also repairs vehicles
+   whose `flatLower` is missing or out of date (see "Follow-up: choosing a flat
+   reads only that society's vehicles" below).
 3. From then on that society's scoped reads are one query, the resident flat
    lookup is two, and the registration cap is a count — the numbers in the table
    above. Un-migrated societies keep working exactly as before, only at the old
@@ -667,11 +669,50 @@ clock, and read sharing), `tests/home-society-search.test.js` (updated to the
 id), `tests/entry-society-lookup.test.js` (the Add vehicle page: its requests,
 its read budget, and a registration end to end against the real API).
 
-Still open on the Add vehicle page: choosing a flat asks for the vehicles of
-that flat number in **every** society (`flatLower == x`, filtered afterwards),
-so a flat number many societies share, such as A-101, reads all of their
-vehicles. Narrowing that query to the society would make it one read per
-vehicle of that flat.
+### Follow-up: choosing a flat reads only that society's vehicles
+
+Choosing a flat on the Add vehicle page asked for that flat number's vehicles
+in **every** society (`flatLower == x`) and dropped the other societies'
+records afterwards, so a flat number that many societies share, such as A-101,
+read all of their vehicles. The admin portal's flat search and the
+registration's own check did the same. All three now ask for the society's
+vehicles of that flat only: `societyId == id` and `flatLower == x`.
+
+This finds every record the old query kept: the registration, the bulk import
+and the migration always write `flatLower` together with `societyId`, and
+vehicle writes already carried `societyId` before `flatLower` was introduced.
+Firestore answers two equality filters from its automatic single-field
+indexes, so no composite index is needed. The registration's transaction also
+no longer holds other societies' records of the same flat.
+
+Measured with 10 societies whose A-101 holds 19 vehicles between them
+(`tests/flat-lookup-scope.test.js`):
+
+| Request | Before | After |
+| --- | --- | --- |
+| Choosing A-101 on the Add vehicle page (Aangan has 2 vehicles there) | 19 | 2 |
+| The admin's flat search for A-101 | 19 | 2 |
+| Registering a vehicle in A-101 (Bloom has 1 there) | 25 | 7 |
+
+The page itself was also driven against the real API: four visits over 20
+minutes, each opening the page and choosing a flat that holds 10 of the
+society's vehicles and 2 of every other society's. Choosing the flat cost 29
+reads and now costs 11: the society's own 10 vehicles and the device check.
+The four visits cost 42 reads instead of 96.
+
+A society that has not been migrated still runs its older-record query (the
+flat name in three spellings, across all societies), because records without
+`societyId` cannot be found any other way. The migration removes it.
+
+Bulk imports did not write `flatLower`, so in a migrated society the flat
+lookups could not see vehicles imported after the migration: the page showed
+their slots as free and the registration did not count them against the
+flat's allowance. An import that moved a vehicle to another flat also left the
+old value behind. Imports now write it on every added and updated vehicle, and
+the migration also repairs a `flatLower` that is missing or out of date.
+**After deploying, press "Speed up reads" once more for each society whose
+vehicles were bulk-imported after its last press.** Like the first run, it
+reads every vehicle, booking, guard and admin record once.
 
 ### Verifying after deploy
 
