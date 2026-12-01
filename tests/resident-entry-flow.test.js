@@ -164,8 +164,10 @@ function loadEntry(t, societyDoc = { name: 'Aangan', flatList: ['A1-103'], max2W
                 ? { ok: false, status: 400, json: async () => ({ error: 'Firebase ID token is required' }) }
                 : json({ token: 't' });
         }
-        if (parsed.pathname.endsWith('/societies')) {
-            return json([{ id: 'aangan', name: 'Aangan', flatList: societyDoc.flatList, ...societyDoc }]);
+        // One society by name or id; a request for the list of all of them
+        // would get the empty catch-all below, and the flats would not load.
+        if (parsed.pathname.endsWith('/societies/verify')) {
+            return json({ id: 'aangan', name: 'Aangan', flatList: societyDoc.flatList, ...societyDoc });
         }
         if (parsed.pathname.endsWith('/admin-contact')) return { ok: false, status: 404, json: async () => ({}) };
         if (parsed.pathname.endsWith('/vehicles') && init.method === 'POST') {

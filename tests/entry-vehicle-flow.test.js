@@ -24,12 +24,13 @@ test('entry UI handles an unbound legacy registration without exposing saved veh
         if (parsed.pathname.endsWith('/auth/token')) {
             return { ok: true, json: async () => ({ token: 'test-token' }) };
         }
-        if (parsed.pathname.endsWith('/societies')) {
+        // The page asks for its one society, not the list of all of them.
+        if (parsed.pathname.endsWith('/societies/verify')) {
             return {
                 ok: true,
-                json: async () => [{
+                json: async () => ({
                     id: 'aangan', name: 'Aangan', flatList: ['A-103'], max2Wheeler: 1, max4Wheeler: 1
-                }]
+                })
             };
         }
         if (parsed.pathname.endsWith('/admin-contact')) {
@@ -65,6 +66,9 @@ test('entry UI handles an unbound legacy registration without exposing saved veh
 
     const flatSelect = window.document.getElementById('flatSelect');
     assert.equal(flatSelect.options.length, 2, 'society flats load from the API');
+    const societyCall = calls.find(call => call.url.pathname.endsWith('/societies/verify'));
+    assert.equal(societyCall.url.searchParams.get('name'), 'Aangan', 'no saved session: asked by the name it shows');
+    assert.ok(!calls.some(call => call.url.pathname.endsWith('/societies')), 'the list of all societies is not requested');
     flatSelect.value = 'A-103';
     flatSelect.dispatchEvent(new window.Event('change', { bubbles: true }));
     await flush();
@@ -113,7 +117,7 @@ test('entry keeps a working fallback contact link when the admin number cannot b
         const parsed = new URL(String(url), window.location.href);
         if (parsed.pathname.endsWith('/auth/token')) return { ok: true, json: async () => ({ token: 't' }) };
         if (parsed.pathname.endsWith('/admin-contact')) return { ok: true, json: async () => ({ societyId: 'aangan', society: 'Aangan', phone: null }) };
-        if (parsed.pathname.endsWith('/societies')) return { ok: true, json: async () => [{ id: 'aangan', name: 'Aangan', flatList: ['A-103'] }] };
+        if (parsed.pathname.endsWith('/societies/verify')) return { ok: true, json: async () => ({ id: 'aangan', name: 'Aangan', flatList: ['A-103'] }) };
         return { ok: true, json: async () => [] };
     };
 

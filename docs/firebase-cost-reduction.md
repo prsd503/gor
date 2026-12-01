@@ -445,7 +445,7 @@ npm run quota:status -- https://api.owlwatcher.tech/api
 
 Every item above is implemented on the current branch, in the same Firebase
 Cloud Function deployment (no architecture change). Behaviour is unchanged:
-`npm test` is 397 tests: 396 pass, 1 skipped, after `npm ci` in both the root
+`npm test` is 465 tests: 464 pass, 1 skipped, after `npm ci` in both the root
 and `server/` (without `server/node_modules`, `tests/dependency-smoke.test.js`
 fails; it is an environment check, not a product test).
 `npm run check` is clean. `tests/cost-reduction.test.js`
@@ -484,7 +484,7 @@ register itself (40 documents), which is the data the page displays.
 | 7 | The update popup no longer polls every 60 s: the policy is kept in `localStorage` for 12 h, re-checked on start/focus/online, and `/api/app-version` is sent with `max-age=600, s-maxage=3600`. | `update-popup.js`, `server/index.js` |
 | 8 | CORS preflight cached 24 h (`maxAge: 86400`) — this was one wasted invocation per JSON/Auth request; function timeout 60 → 30 s; `QUOTA_REFRESH_MS` 60 → 300 s; `READ_CACHE_TTL_MS` 20 → 60 s; imports read the registry once for the whole file instead of once per 100 rows. | `server/index.js`, `server/firebase.js`, `.env` examples |
 | 9 | The maintenance job gains `pruneSpinHistory()` (attempts older than 7 days, day buckets older than 5 years), exposed as `POST /api/maintenance/prune-spin-history` and in the master portal. | `lib/maintenance.js`, `admin-logic.js` |
-| 10 | Per-flat counts in `GET /api/societies/:id/flats` and the society vehicle cap use aggregate `count()` (billed per 1,000 documents). | `server/index.js`, `lib/local-store.js` |
+| 10 | The society vehicle cap uses aggregate `count()` (billed per 1,000 documents). The per-flat counts in `GET /api/societies/:id/flats` first became counts too, and were later removed (see "Admin portal cards load on demand" below). | `server/index.js`, `lib/local-store.js` |
 
 ### The one-off migration (do this once per society)
 
@@ -500,7 +500,9 @@ society is explicitly migrated:
 2. The job stamps `societyId` on every legacy vehicle/booking/guard/admin record
    that names the society, adds `flatLower` to its vehicles, and records the fact
    in `societyFlags/{societyId}`. It is idempotent and touches no record that
-   already belongs to another society.
+   already belongs to another society. Running it again also repairs vehicles
+   whose `flatLower` is missing or out of date (see "Follow-up: choosing a flat
+   reads only that society's vehicles" below).
 3. From then on that society's scoped reads are one query, the resident flat
    lookup is two, and the registration cap is a count — the numbers in the table
    above. Un-migrated societies keep working exactly as before, only at the old
@@ -536,6 +538,181 @@ Tests: `tests/quota.test.js` (query shape, 60 s minimum, 400 fallback),
 `tests/api-config.test.js` and `tests/home-society-search.test.js` (the real
 home page's reads leave with no pre-check headers), and
 `tests/cost-reduction.test.js` (ads cache headers).
+
+### Follow-up: admin portal cards load on demand
+
+Signing in to the admin portal used to fetch every card's data at once, whether
+or not the admin needed it: notices, facility names (twice), every booking of
+the society, the flat list, and for the master the society record (twice).
+Now every card starts closed and fetches its own data only when it is opened.
+
+| Change | Effect | Where |
+| --- | --- | --- |
+| Every card's title is a button; the card body starts hidden. A card loads the first time it is opened, once per society: closing and reopening it fetches nothing, and a load that failed is retried on the next open. | Signing in reads only the membership (needed to know the society). A card nobody opens costs nothing. | `admin.html`, `admin-logic.js` |
+| When the master switches society, only open cards reload; closed cards are cleared and load when opened. Signing out closes every card. | Switching society no longer refetches six things. Old data never sits in a closed card. | `admin-logic.js` |
+| "Book a facility" passes the facility names it fetched to the bookings list. Saving a vehicle no longer downloads the flat list again. | One request fewer per open; none per save. | `admin-logic.js` |
+| `GET /api/societies/:id/flats` returns only the list. It ran three count queries per flat on every call (at least 3 reads per flat, so about 600 for a 200-flat society). The counts also matched other societies' flats of the same name, and no page used them. | Measured in the test with 103 flats and no cache: 2 reads instead of 311. | `server/index.js` |
+
+Cards and what opening them fetches: **Add / edit vehicle** → the flat list;
+**Notice board** → the notices; **Facility names** → the facility names;
+**Book a facility** → the facility names and the bookings; **Bulk vehicle
+management** → for the master only, the society record (limits and flat
+list). Search, guards, the danger zone, and the master's controls, jobs and
+spin counts fetch nothing until a button inside them is pressed.
+
+Tests: `tests/admin-sections.test.js` (sign-in fetches only the membership,
+each card fetches only its own data once, retry after a failure, society
+switch, edit, save, sign-out) and `tests/master-admin-controls.test.js`
+(the flat list for 103 flats stays within 4 reads).
+
+### Follow-up: guard portal and staff membership checks
+
+A guard's requests were the most expensive per request in the app. Every staff
+request runs a membership check, and for a guard that check found no
+`admins/{email}` record, so it fell back to reading the **whole `admins`
+collection** (to rule out an older admin record saved under a mixed-case key).
+That was cached for only 5 seconds, so nearly every search paid it again. The
+page also named the society by its display name, which costs a read of every
+society, and the guard's own-record request read the society's whole guard
+list.
+
+| Change | Where |
+| --- | --- |
+| A record keyed by the lowercase email decides: `admins/{email}`, then `guards/{email}`. An email is never both an admin and a guard, so a guard's checks never read the admins collection. `POST /api/guards` refuses an admin's email (409 `email-is-admin`) so it stays that way, and the admin portal shows why. | `lib/authorization.js`, `server/index.js`, `admin-logic.js` |
+| Only when neither record exists, older records saved under another key are looked up through an index of just those records. It is reused until the API writes to that collection or 10 minutes pass. A reused match is re-read with the 5 s membership TTL, so disabling or deleting a record still takes effect within seconds. | `lib/authorization.js` |
+| "This email has no admin record" is cached for a minute (`missTtlMs`); found records keep 5 s. A write through the API clears both. | `lib/authorization.js`, `lib/db-layer.js` |
+| A guard's own-record request is answered from the record the membership check just read. Guard entries carry `societyId`. | `server/index.js` |
+| The page names the society by id (falling back to the name on an older server), and fetches the guard list only when **Start your shift** is opened. "Set me active" and search errors are reported instead of being shown as success or "no vehicle". | `guard.html`, `guard-logic.js` |
+
+Measured on the real API with the production 60 s cache (5 societies, 9 admin
+records, 8 guards, `tests/guard-session-reads.test.js`):
+
+| Step | Before | After |
+| --- | --- | --- |
+| Sign-in check (staff role) | 11 | **2** |
+| Guard's own record | 12 | **1** |
+| Guard list (Start your shift) | 0 (already read above) | 5, only when opened |
+| A search 6 s later | 19 | **3** |
+| A search 1 min later | 19 | **4** |
+
+For the whole session above (sign-in, a search, the shift card, two later
+searches, and signing in again two hours later) that is 19 reads instead of 85.
+No step reads the admins collection now. Only an email that is neither an
+admin nor a guard (a stranger, or a typo on the sign-in page) still reads both
+collections, at most once per 10 minutes per server, to rule out older
+records.
+
+Tests: `tests/staff-membership-cache.test.js` (read counts with a fake clock,
+the lookup order, older mixed-case records, quick revocation, records added by
+hand), `tests/guard-session-reads.test.js` (the numbers above, and saving a
+guard with an admin's email), `tests/guard-portal.test.js` (the page's
+requests) and `tests/admin-sections.test.js` (the admin portal shows the
+refusal).
+
+### Follow-up: home page and society screen
+
+Every resident visit goes through `index.html`: the home page, the society
+search, and the society screen with the guard on duty, the society's ads and
+its notice. Most of their cost came from naming the society by its display
+name. Every request did that: the page saved the name in place of the id
+`/societies/verify` returns. Each name lookup missed the direct read and fell
+back to reading **every society**, and the screen's three requests did it
+separately. Ads saved under a mixed-case id (`ads/Aangan`, as `greet.html`
+writes them) or missing altogether read the whole `ads` collection, and a
+society with no notice paid five or six reads for legacy lookups. All of it
+was repeated once the one-minute cache ran out.
+
+| Change | Where |
+| --- | --- |
+| The page keeps the society id from `/societies/verify` and sends it in every later request (`entry.html` still gets the name, which it shows). A failed guard request is no longer repeated by name. | `index.html` |
+| A display name (older pages, the Android app until rebuilt) is looked up in an index of names to ids, built from one read of `societies` and kept for an hour; the society is then read by id and must still answer to the name. An unknown name rebuilds the index at most once a minute. While the collection read behind the index would still be cached, and only until the API writes to `societies`, its copies stand in for reads by id. | `lib/authorization.js`, `lib/db-layer.js` (`cacheTtlMs`) |
+| Identical reads that overlap share one Firestore call (the screen's requests all need the same society). Only cacheable reads are shared, never one that started before a write to its collection, never `fresh` ones or with the cache off. | `lib/db-layer.js` |
+| Ads: same lookup order as before, but the case-insensitive step uses an index of ad document ids (kept an hour; an unknown id rebuilds it at most every 10 minutes), the matched document is read by id, and the society's other names are tried too. | `server/index.js` (`findAdsDocument`) |
+| "This society has no notice under an older name" is remembered for an hour, or until the API writes a notice. The notice document itself keeps the one-minute cache, so a new notice shows within a minute everywhere. | `server/index.js` (`readSocietyDocument`) |
+| `configs/owlwatcher` is kept 10 minutes, `ads/global` 5 and `app_config/appVersion` 10 (they change rarely; the browser already keeps the last two that long). | `server/index.js` |
+| The Add vehicle page asks for its one society (`/societies/verify`, by the id the society screen saved) instead of the list of every society, and names the society by that id in its later requests. | `entry.html` |
+
+Measured on the real API with the production 60 s cache. The data is 10
+societies; 5 ads documents, 4 of them under a display name as in production;
+one society with a notice. The workload is 12 visits over 84 minutes (home
+page, society search, society screen, one plate search), each followed by the
+page being opened again 90 s later:
+
+| | Reads |
+| --- | --- |
+| Before | 564 |
+| After, with the old page (names) | 188 |
+| After, with the new page (ids) | **186** |
+
+A warm visit to a society with a notice and ads now costs 3 reads, one per
+document it shows; it was about 8, and opening the page again was 20 to 23.
+Fifteen visits two minutes apart to a society with no ads and no notice cost
+53 reads instead of 325. The home page itself costs 2 reads, then nothing for
+five minutes. Most of the saving is on the server, so it also applies to
+copies of the old page until they are updated. The page change saves a few
+reads more, and the facility calendar gets the id too.
+
+The Add vehicle page (`entry.html`), measured the same way with 10 societies:
+opening it cost 13 reads, 10 of them for the list of every society. It now
+costs 3: the society, its admin's record (for the contact button) and its
+settings. Opened again within the minute it costs nothing, as before.
+
+What waits longer than before: a brand-new ads document added outside the API
+can take up to 10 minutes to appear, and a team phone change up to 10 minutes
+on a second server. A notice or guard change through the portals shows at once
+on the server that saved it, and within a minute elsewhere.
+
+Tests: `tests/home-page-reads.test.js` (the page's requests in a DOM, and the
+read budgets above against the real API, including edits by hand in the
+console), `tests/society-lookup-cache.test.js` (the name index on a fake
+clock, and read sharing), `tests/home-society-search.test.js` (updated to the
+id), `tests/entry-society-lookup.test.js` (the Add vehicle page: its requests,
+its read budget, and a registration end to end against the real API).
+
+### Follow-up: choosing a flat reads only that society's vehicles
+
+Choosing a flat on the Add vehicle page asked for that flat number's vehicles
+in **every** society (`flatLower == x`) and dropped the other societies'
+records afterwards, so a flat number that many societies share, such as A-101,
+read all of their vehicles. The admin portal's flat search and the
+registration's own check did the same. All three now ask for the society's
+vehicles of that flat only: `societyId == id` and `flatLower == x`.
+
+This finds every record the old query kept: the registration, the bulk import
+and the migration always write `flatLower` together with `societyId`, and
+vehicle writes already carried `societyId` before `flatLower` was introduced.
+Firestore answers two equality filters from its automatic single-field
+indexes, so no composite index is needed. The registration's transaction also
+no longer holds other societies' records of the same flat.
+
+Measured with 10 societies whose A-101 holds 19 vehicles between them
+(`tests/flat-lookup-scope.test.js`):
+
+| Request | Before | After |
+| --- | --- | --- |
+| Choosing A-101 on the Add vehicle page (Aangan has 2 vehicles there) | 19 | 2 |
+| The admin's flat search for A-101 | 19 | 2 |
+| Registering a vehicle in A-101 (Bloom has 1 there) | 25 | 7 |
+
+The page itself was also driven against the real API: four visits over 20
+minutes, each opening the page and choosing a flat that holds 10 of the
+society's vehicles and 2 of every other society's. Choosing the flat cost 29
+reads and now costs 11: the society's own 10 vehicles and the device check.
+The four visits cost 42 reads instead of 96.
+
+A society that has not been migrated still runs its older-record query (the
+flat name in three spellings, across all societies), because records without
+`societyId` cannot be found any other way. The migration removes it.
+
+Bulk imports did not write `flatLower`, so in a migrated society the flat
+lookups could not see vehicles imported after the migration: the page showed
+their slots as free and the registration did not count them against the
+flat's allowance. An import that moved a vehicle to another flat also left the
+old value behind. Imports now write it on every added and updated vehicle, and
+the migration also repairs a `flatLower` that is missing or out of date.
+**After deploying, press "Speed up reads" once more for each society whose
+vehicles were bulk-imported after its last press.** Like the first run, it
+reads every vehicle, booking, guard and admin record once.
 
 ### Verifying after deploy
 

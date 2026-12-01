@@ -59,6 +59,48 @@
         .spin-note { margin: 8px 0 0; font-size: 0.82rem; color: var(--ow-muted); }
         .spin-error { color: var(--ow-danger); font-weight: 600; }
         #bulk-section { margin-top: 12px; }
+        /* Collapsible cards. Every card starts closed and fetches its data only
+           when it is opened (admin-logic.js, "Cards open on demand"). The title
+           is a real button so it works with the keyboard and screen readers.
+           theme.css loads after this block, so these selectors are scoped under
+           main to outrank its button hover/press rules. */
+        main .section-heading { margin: 0; }
+        .card-header .section-heading { flex: 1 1 auto; min-width: 0; }
+        #search-section .card-header { margin-bottom: 0; }
+        main .section-toggle {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            width: 100%;
+            min-height: 0;
+            margin: 0;
+            padding: 2px 0;
+            border-radius: 6px;
+            background: transparent;
+            color: inherit;
+            box-shadow: none;
+            font: inherit;
+            letter-spacing: inherit;
+            text-align: left;
+        }
+        main .section-toggle::after {
+            content: "";
+            flex: none;
+            width: 9px;
+            height: 9px;
+            margin-right: 6px;
+            border-right: 2px solid currentColor;
+            border-bottom: 2px solid currentColor;
+            opacity: 0.6;
+            transform: translateY(-3px) rotate(45deg);
+            transition: transform 0.2s ease;
+        }
+        main .section-toggle[aria-expanded="true"]::after { transform: translateY(2px) rotate(-135deg); }
+        main .section-toggle:not(:disabled):hover,
+        main .section-toggle:not(:disabled):active { transform: none; box-shadow: none; filter: none; }
+        main .section-toggle:focus-visible { box-shadow: 0 0 0 4px var(--ow-ring); }
+        main .section-body { margin-top: 14px; }
     </style>
     <meta name="color-scheme" content="light dark">
     <meta name="theme-color" content="#f4f2ef" media="(prefers-color-scheme: light)">
@@ -133,227 +175,249 @@
         </section>
 
         <!-- Master Admin Controls Panel -->
-        <section class="card card-danger" id="master-admin-panel" style="display:none;" aria-labelledby="masterTitle">
-            <h2 id="masterTitle">👑 Master admin controls</h2>
-            <label for="masterSocietyInput">Switch active society</label>
-            <div class="input-row">
-                <input type="text" id="masterSocietyInput" placeholder="Enter target society name">
-                <button type="button" id="masterSaveSocietyBtn" class="btn-danger">Update</button>
-            </div>
-            <label for="masterPhoneInput"><span class="ow-brand">Owl Watcher</span> team phone</label>
-            <div class="input-row">
-                <input type="text" id="masterPhoneInput" placeholder="Team WhatsApp number">
-                <button type="button" id="masterSavePhoneBtn" class="btn-success">Save</button>
+        <section class="card card-danger" id="master-admin-panel" style="display:none;" aria-labelledby="masterTitle" data-section="masterControls">
+            <h2 class="section-heading" id="masterTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="masterControlsBody">👑 Master admin controls</button></h2>
+            <div class="section-body" id="masterControlsBody" hidden>
+                <label for="masterSocietyInput">Switch active society</label>
+                <div class="input-row">
+                    <input type="text" id="masterSocietyInput" placeholder="Enter target society name">
+                    <button type="button" id="masterSaveSocietyBtn" class="btn-danger">Update</button>
+                </div>
+                <label for="masterPhoneInput"><span class="ow-brand">Owl Watcher</span> team phone</label>
+                <div class="input-row">
+                    <input type="text" id="masterPhoneInput" placeholder="Team WhatsApp number">
+                    <button type="button" id="masterSavePhoneBtn" class="btn-success">Save</button>
+                </div>
             </div>
         </section>
 
         <!-- Maintenance jobs (master login only). Run on demand — there is no
              scheduled Cloud Run job anymore, so nothing happens until pressed. -->
-        <section class="card card-subtle" id="masterMaintenanceSection" style="display: none;" aria-labelledby="maintenanceTitle">
-            <h2 id="maintenanceTitle">🔧 Scheduled jobs (run on demand)</h2>
-            <p class="note small">Nothing runs on a schedule anymore. Press a button when you want the job to run; each one works across <b>all societies</b>. Both jobs are safe to repeat — if a large run times out, press the same button again to continue.</p>
-            <div class="form-actions">
-                <button type="button" id="btnShiftNotices" class="btn-secondary">Shift daily notices (12am IST rollover)</button>
-                <button type="button" id="btnCleanupBookings" class="btn-secondary">Delete facility bookings older than 7 days</button>
-                <button type="button" id="btnPruneSpinHistory" class="btn-secondary">Delete spin history older than its retention window</button>
-                <button type="button" id="btnMigrateLegacy" class="btn-secondary">Speed up reads (tag legacy records once)</button>
+        <section class="card card-subtle" id="masterMaintenanceSection" style="display: none;" aria-labelledby="maintenanceTitle" data-section="maintenance">
+            <h2 class="section-heading" id="maintenanceTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="maintenanceBody">🔧 Scheduled jobs (run on demand)</button></h2>
+            <div class="section-body" id="maintenanceBody" hidden>
+                <p class="note small">Nothing runs on a schedule anymore. Press a button when you want the job to run; each one works across <b>all societies</b>. Both jobs are safe to repeat — if a large run times out, press the same button again to continue.</p>
+                <div class="form-actions">
+                    <button type="button" id="btnShiftNotices" class="btn-secondary">Shift daily notices (12am IST rollover)</button>
+                    <button type="button" id="btnCleanupBookings" class="btn-secondary">Delete facility bookings older than 7 days</button>
+                    <button type="button" id="btnPruneSpinHistory" class="btn-secondary">Delete spin history older than its retention window</button>
+                    <button type="button" id="btnMigrateLegacy" class="btn-secondary">Speed up reads (tag legacy records once)</button>
+                </div>
+                <p id="maintenanceStatus" class="note" role="status"></p>
             </div>
-            <p id="maintenanceStatus" class="note" role="status"></p>
         </section>
 
         <!-- Spin Statistics Widget (Visible only to MasterAdmin) -->
-        <section class="card card-subtle" id="masterAdminSpinSection" style="display: none;" aria-labelledby="spinTitle">
-            <h2 id="spinTitle">📊 Society spin counts</h2>
-            <label for="adminSocietyQuery">Society name</label>
-            <div class="input-row">
-                <input type="text" id="adminSocietyQuery" placeholder="Enter society name">
-                <button type="button" id="checkSpinsBtn">Check spins</button>
+        <section class="card card-subtle" id="masterAdminSpinSection" style="display: none;" aria-labelledby="spinTitle" data-section="spins">
+            <h2 class="section-heading" id="spinTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="spinBody">📊 Society spin counts</button></h2>
+            <div class="section-body" id="spinBody" hidden>
+                <label for="adminSocietyQuery">Society name</label>
+                <div class="input-row">
+                    <input type="text" id="adminSocietyQuery" placeholder="Enter society name">
+                    <button type="button" id="checkSpinsBtn">Check spins</button>
+                </div>
+                <div class="form-actions">
+                    <button type="button" id="repairSpinsBtn" class="btn-secondary btn-sm">Repair spin data</button>
+                </div>
+                <p class="note small">Rewrites <b>societyId</b> onto older spin documents so the counts line up.</p>
+                <div id="spinStatsResult" class="note"></div>
             </div>
-            <div class="form-actions">
-                <button type="button" id="repairSpinsBtn" class="btn-secondary btn-sm">Repair spin data</button>
-            </div>
-            <p class="note small">Rewrites <b>societyId</b> onto older spin documents so the counts line up.</p>
-            <div id="spinStatsResult" class="note"></div>
         </section>
 
         <!-- Search & Manage Section -->
-        <section class="card" id="search-section" style="display:none;" aria-labelledby="searchTitle">
+        <section class="card" id="search-section" style="display:none;" aria-labelledby="searchTitle" data-section="search">
             <div class="card-header">
-                <h2 class="section-title" id="searchTitle">Search &amp; manage</h2>
+                <h2 class="section-title section-heading" id="searchTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="searchBody">Search &amp; manage</button></h2>
                 <button type="button" id="logoutBtn" class="btn-danger-soft btn-sm">Logout</button>
             </div>
-            <label for="adminSearch">Vehicle number</label>
-            <div class="input-row">
-                <input type="text" id="adminSearch" class="uppercase" placeholder="e.g. GJ01AB1234">
-                <button type="button" id="adminSearchBtn">Search</button>
+            <div class="section-body" id="searchBody" hidden>
+                <label for="adminSearch">Vehicle number</label>
+                <div class="input-row">
+                    <input type="text" id="adminSearch" class="uppercase" placeholder="e.g. GJ01AB1234">
+                    <button type="button" id="adminSearchBtn">Search</button>
+                </div>
+                <div id="admin-results"></div>
             </div>
-            <div id="admin-results"></div>
         </section>
 
         <!-- Main Data & Operations Section -->
         <div id="data-section" class="stack" style="display:none;">
-            <section class="card" aria-labelledby="registryTitle">
-                <h2 id="registryTitle">🚗 Add / edit vehicle</h2>
-                <label for="vNum">Vehicle number</label>
-                <input type="text" id="vNum" class="uppercase" placeholder="Vehicle Number">
-                <label for="fNum">Flat number / name</label>
-                <input type="text" id="fNum" class="uppercase" list="flatNumberOptions" maxlength="80" autocomplete="off"
-                    placeholder="Start typing the flat number" aria-describedby="fNumHint">
-                <datalist id="flatNumberOptions"></datalist>
-                <p class="note small" id="fNumHint">Choose from this society's registered flat numbers.</p>
-                <div class="row">
-                    <div>
-                        <label for="rType">Resident type</label>
-                        <select id="rType">
-                            <option value="">Select Resident Type</option>
-                            <option value="Owner">Owner</option>
-                            <option value="Tenant">Tenant</option>
-                        </select>
+            <section class="card" aria-labelledby="registryTitle" data-section="vehicleForm">
+                <h2 class="section-heading" id="registryTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="vehicleFormBody">🚗 Add / edit vehicle</button></h2>
+                <div class="section-body" id="vehicleFormBody" hidden>
+                    <label for="vNum">Vehicle number</label>
+                    <input type="text" id="vNum" class="uppercase" placeholder="Vehicle Number">
+                    <label for="fNum">Flat number / name</label>
+                    <input type="text" id="fNum" class="uppercase" list="flatNumberOptions" maxlength="80" autocomplete="off"
+                        placeholder="Start typing the flat number" aria-describedby="fNumHint">
+                    <datalist id="flatNumberOptions"></datalist>
+                    <p class="note small" id="fNumHint">Choose from this society's registered flat numbers.</p>
+                    <div class="row">
+                        <div>
+                            <label for="rType">Resident type</label>
+                            <select id="rType">
+                                <option value="">Select Resident Type</option>
+                                <option value="Owner">Owner</option>
+                                <option value="Tenant">Tenant</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="vType">Vehicle type</label>
+                            <select id="vType">
+                                <option value="2-Wheeler">2-Wheeler</option>
+                                <option value="3-Wheeler">3-Wheeler</option>
+                                <option value="4-Wheeler">4-Wheeler</option>
+                            </select>
+                        </div>
                     </div>
-                    <div>
-                        <label for="vType">Vehicle type</label>
-                        <select id="vType">
-                            <option value="2-Wheeler">2-Wheeler</option>
-                            <option value="3-Wheeler">3-Wheeler</option>
-                            <option value="4-Wheeler">4-Wheeler</option>
-                        </select>
+                    <label for="mNum">Mobile number</label>
+                    <input type="text" id="mNum" placeholder="Mobile Number">
+                    <div class="form-actions">
+                        <button type="button" id="saveBtn">Add / edit vehicle registry</button>
                     </div>
-                </div>
-                <label for="mNum">Mobile number</label>
-                <input type="text" id="mNum" placeholder="Mobile Number">
-                <div class="form-actions">
-                    <button type="button" id="saveBtn">Add / edit vehicle registry</button>
                 </div>
             </section>
 
-            <section class="card" aria-labelledby="noticeAdminTitle">
-                <h2 id="noticeAdminTitle">📢 Notice board</h2>
-                <label for="todayMsg">Today's notice</label>
-                <textarea id="todayMsg" placeholder="Visible now..." rows="3"></textarea>
-                <label for="tomorrowMsg">Tomorrow's notice</label>
-                <textarea id="tomorrowMsg" placeholder="Set for tomorrow..." rows="3"></textarea>
-                <p class="note">Tomorrow’s notice becomes today’s notice at 12:00 am IST (midnight); the tomorrow field is then cleared.</p>
-                <p class="note note-warning">⚠️ Publicly visible. Do not upload personal data.</p>
-                <div class="form-actions">
-                    <button type="button" id="postNoticeBtn">Update notices</button>
-                    <button type="button" id="deleteNoticeBtn" class="btn-danger-soft">Clear all notices</button>
+            <section class="card" aria-labelledby="noticeAdminTitle" data-section="notices">
+                <h2 class="section-heading" id="noticeAdminTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="noticesBody">📢 Notice board</button></h2>
+                <div class="section-body" id="noticesBody" hidden>
+                    <label for="todayMsg">Today's notice</label>
+                    <textarea id="todayMsg" placeholder="Visible now..." rows="3"></textarea>
+                    <label for="tomorrowMsg">Tomorrow's notice</label>
+                    <textarea id="tomorrowMsg" placeholder="Set for tomorrow..." rows="3"></textarea>
+                    <p class="note">Tomorrow’s notice becomes today’s notice at 12:00 am IST (midnight); the tomorrow field is then cleared.</p>
+                    <p class="note note-warning">⚠️ Publicly visible. Do not upload personal data.</p>
+                    <div class="form-actions">
+                        <button type="button" id="postNoticeBtn">Update notices</button>
+                        <button type="button" id="deleteNoticeBtn" class="btn-danger-soft">Clear all notices</button>
+                    </div>
                 </div>
             </section>
 
-            <section class="card" aria-labelledby="guardsTitle">
-                <h2 id="guardsTitle">🛡️ Security guards</h2>
-                <label for="searchGuardName">Find a guard</label>
-                <div class="input-row">
-                    <input type="text" id="searchGuardName" placeholder="Search by name...">
-                    <button type="button" id="searchGuardBtn" class="btn-secondary">Search</button>
-                </div>
-                <label for="gEmail">Guard email (ID)</label>
-                <input type="email" id="gEmail" placeholder="Guard Email (ID)">
-                <label for="gName">Full name</label>
-                <input type="text" id="gName" placeholder="Guard Full Name">
-                <label for="gPhone">Mobile number</label>
-                <input type="text" id="gPhone" placeholder="Guard Mobile Number">
-                <div class="form-actions">
-                    <button type="button" id="addGuardBtn">Add / update guard</button>
-                    <button type="button" id="deleteGuardBtn" class="btn-danger-soft">Delete</button>
+            <section class="card" aria-labelledby="guardsTitle" data-section="guards">
+                <h2 class="section-heading" id="guardsTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="guardsBody">🛡️ Security guards</button></h2>
+                <div class="section-body" id="guardsBody" hidden>
+                    <label for="searchGuardName">Find a guard</label>
+                    <div class="input-row">
+                        <input type="text" id="searchGuardName" placeholder="Search by name...">
+                        <button type="button" id="searchGuardBtn" class="btn-secondary">Search</button>
+                    </div>
+                    <label for="gEmail">Guard email (ID)</label>
+                    <input type="email" id="gEmail" placeholder="Guard Email (ID)">
+                    <label for="gName">Full name</label>
+                    <input type="text" id="gName" placeholder="Guard Full Name">
+                    <label for="gPhone">Mobile number</label>
+                    <input type="text" id="gPhone" placeholder="Guard Mobile Number">
+                    <div class="form-actions">
+                        <button type="button" id="addGuardBtn">Add / update guard</button>
+                        <button type="button" id="deleteGuardBtn" class="btn-danger-soft">Delete</button>
+                    </div>
                 </div>
             </section>
 
             <!-- FACILITY MANAGEMENT SECTION -->
-            <section class="card" aria-labelledby="facilityNamesTitle">
-                <h2 id="facilityNamesTitle">🏢 Facility names (F1–F5)</h2>
-                <label for="name_F1">F1</label>
-                <input type="text" id="name_F1" placeholder="Name for F1 (e.g. Hall 1)">
-                <label for="name_F2">F2</label>
-                <input type="text" id="name_F2" placeholder="Name for F2 (e.g. Badminton Court)">
-                <label for="name_F3">F3</label>
-                <input type="text" id="name_F3" placeholder="Name for F3 (e.g. Gym)">
-                <label for="name_F4">F4</label>
-                <input type="text" id="name_F4" placeholder="Name for F4 (e.g. Swimming Pool)">
-                <label for="name_F5">F5</label>
-                <input type="text" id="name_F5" placeholder="Name for F5 (e.g. Club House)">
-                <div class="form-actions">
-                    <button type="button" id="saveAllFacilityNamesBtn">Save all names</button>
+            <section class="card" aria-labelledby="facilityNamesTitle" data-section="facilityNames">
+                <h2 class="section-heading" id="facilityNamesTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="facilityNamesBody">🏢 Facility names (F1–F5)</button></h2>
+                <div class="section-body" id="facilityNamesBody" hidden>
+                    <label for="name_F1">F1</label>
+                    <input type="text" id="name_F1" placeholder="Name for F1 (e.g. Hall 1)">
+                    <label for="name_F2">F2</label>
+                    <input type="text" id="name_F2" placeholder="Name for F2 (e.g. Badminton Court)">
+                    <label for="name_F3">F3</label>
+                    <input type="text" id="name_F3" placeholder="Name for F3 (e.g. Gym)">
+                    <label for="name_F4">F4</label>
+                    <input type="text" id="name_F4" placeholder="Name for F4 (e.g. Swimming Pool)">
+                    <label for="name_F5">F5</label>
+                    <input type="text" id="name_F5" placeholder="Name for F5 (e.g. Club House)">
+                    <div class="form-actions">
+                        <button type="button" id="saveAllFacilityNamesBtn">Save all names</button>
+                    </div>
                 </div>
             </section>
 
             <!-- BOOKING SECTION -->
-            <section class="card booking-section" aria-labelledby="bookTitle">
-                <h2 id="bookTitle">📅 Book a facility</h2>
-                <label for="facilitySelect">Facility</label>
-                <select id="facilitySelect"></select>
-                <label for="bookingDate">Date</label>
-                <input type="date" id="bookingDate">
-                <div id="bookingTimeContainer"></div>
-                <div class="form-actions">
-                    <button type="button" id="bookFacilityBtn">Confirm booking</button>
-                </div>
-                <p class="note small">⚠️ Bookings older than 7 days are deleted automatically, and bookings can be made up to 6 months ahead.</p>
-                <div id="active-bookings-list"></div>
-            </section>
-
-            <section class="card" aria-labelledby="bulkTitle">
-                <h2 id="bulkTitle">📁 Bulk vehicle management</h2>
-                <label for="excelInput">CSV file</label>
-                <input type="file" id="excelInput">
-                <div class="form-actions">
-                    <button type="button" id="downloadTemplateBtn" class="btn-secondary">Download CSV template</button>
-                    <button type="button" id="importBtn">Bulk import CSV file</button>
-                    <button type="button" id="bulkDeleteTopBtn" class="btn-danger-soft" data-master-only style="display: none;">Bulk delete from CSV</button>
-                </div>
-                <p class="note small">Columns: VehicleNumber, FlatNumber/Name, ResidentType, MobileNumber, VehicleType.
-                    Existing plates are updated only when something changed; identical rows are skipped as duplicates.</p>
-                <div id="import-report" aria-live="polite"></div>
-                <div id="bulk-delete-report" aria-live="polite"></div>
-                <div id="bulk-section" style="display: none;">
+            <section class="card booking-section" aria-labelledby="bookTitle" data-section="booking">
+                <h2 class="section-heading" id="bookTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="bookingBody">📅 Book a facility</button></h2>
+                <div class="section-body" id="bookingBody" hidden>
+                    <label for="facilitySelect">Facility</label>
+                    <select id="facilitySelect"></select>
+                    <label for="bookingDate">Date</label>
+                    <input type="date" id="bookingDate">
+                    <div id="bookingTimeContainer"></div>
                     <div class="form-actions">
-                        <button type="button" id="bulkDeleteBtn" class="btn-danger-soft">Bulk delete</button>
-                        <button type="button" id="exportBtn" class="btn-secondary" data-master-only>Export all data</button>
+                        <button type="button" id="bookFacilityBtn">Confirm booking</button>
                     </div>
-                    <hr>
-                    <h3>🚗 Vehicle allowance limits</h3>
-                    <div class="row">
-                        <div>
-                            <label for="max4WheelerInput">Max 4-wheelers per flat</label>
-                            <input type="number" id="max4WheelerInput" placeholder="e.g. 1" min="0">
-                        </div>
-                        <div>
-                            <label for="max2WheelerInput">Max 2-wheelers per flat</label>
-                            <input type="number" id="max2WheelerInput" placeholder="e.g. 2" min="0">
-                        </div>
-                    </div>
-                    <div class="form-actions">
-                        <button type="button" id="saveSocietyLimitsBtn">Save vehicle limits</button>
-                    </div>
-                    <hr>
-                    <h3>🏘️ Society-wide vehicle limit</h3>
-                    <label for="maxTotalVehiclesInput">Maximum total vehicles in this society</label>
-                    <input type="number" id="maxTotalVehiclesInput" min="0" max="1000000" step="1" placeholder="No limit" disabled>
-                    <p class="note small" id="maxTotalVehiclesHint">Leave blank for no society-wide limit. Zero blocks new vehicles; existing vehicles can still be edited.</p>
-                    <div class="form-actions">
-                        <button type="button" id="saveTotalVehiclesBtn" disabled>Save society-wide limit</button>
-                    </div>
-                    <hr>
-                    <h3>🏠 Flat numbers</h3>
-                    <label for="flatsInput">Flat numbers or names (one per line, or separated by commas)</label>
-                    <textarea id="flatsInput" disabled placeholder="A1-101&#10;A1-102&#10;B1-101" rows="3"></textarea>
-                    <p class="note small">Leave the list empty to let residents and admins type a flat number or name. Put names containing commas in double quotes.</p>
-                    <label for="flatCsvFile">Upload flat numbers or names (CSV)</label>
-                    <input type="file" id="flatCsvFile" disabled accept=".csv,text/csv">
-                    <a class="btn btn-secondary btn-sm" href="data:text/csv;charset=utf-8,FlatNumber%2FName%0AA1-101%0AA1-102%0A" download="flat-numbers-template.csv">Download CSV template</a>
-                    <p class="note small" id="flatCsvStatus" aria-live="polite">The CSV replaces the list in the editor; review it and select Save flat numbers to apply it. Replace the example rows in the template.</p>
-                    <div class="form-actions">
-                        <button type="button" id="saveFlatsBtn" disabled>Save flat numbers</button>
-                    </div>
+                    <p class="note small">⚠️ Bookings older than 7 days are deleted automatically, and bookings can be made up to 6 months ahead.</p>
+                    <div id="active-bookings-list"></div>
                 </div>
             </section>
 
-            <section class="card card-danger" aria-labelledby="dangerTitle">
-                <h2 id="dangerTitle">Danger zone</h2>
-                <p class="muted small">These actions permanently remove data.</p>
-                <div class="form-actions">
-                    <button type="button" id="openDataDeleteBtn" class="btn btn-secondary">Bulk data delete</button>
-                    <button type="button" id="openAccountDeleteBtn" class="btn btn-danger">Delete full account</button>
+            <section class="card" aria-labelledby="bulkTitle" data-section="bulk">
+                <h2 class="section-heading" id="bulkTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="bulkBody">📁 Bulk vehicle management</button></h2>
+                <div class="section-body" id="bulkBody" hidden>
+                    <label for="excelInput">CSV file</label>
+                    <input type="file" id="excelInput">
+                    <div class="form-actions">
+                        <button type="button" id="downloadTemplateBtn" class="btn-secondary">Download CSV template</button>
+                        <button type="button" id="importBtn">Bulk import CSV file</button>
+                        <button type="button" id="bulkDeleteTopBtn" class="btn-danger-soft" data-master-only style="display: none;">Bulk delete from CSV</button>
+                    </div>
+                    <p class="note small">Columns: VehicleNumber, FlatNumber/Name, ResidentType, MobileNumber, VehicleType.
+                        Existing plates are updated only when something changed; identical rows are skipped as duplicates.</p>
+                    <div id="import-report" aria-live="polite"></div>
+                    <div id="bulk-delete-report" aria-live="polite"></div>
+                    <div id="bulk-section" style="display: none;">
+                        <div class="form-actions">
+                            <button type="button" id="bulkDeleteBtn" class="btn-danger-soft">Bulk delete</button>
+                            <button type="button" id="exportBtn" class="btn-secondary" data-master-only>Export all data</button>
+                        </div>
+                        <hr>
+                        <h3>🚗 Vehicle allowance limits</h3>
+                        <div class="row">
+                            <div>
+                                <label for="max4WheelerInput">Max 4-wheelers per flat</label>
+                                <input type="number" id="max4WheelerInput" placeholder="e.g. 1" min="0">
+                            </div>
+                            <div>
+                                <label for="max2WheelerInput">Max 2-wheelers per flat</label>
+                                <input type="number" id="max2WheelerInput" placeholder="e.g. 2" min="0">
+                            </div>
+                        </div>
+                        <div class="form-actions">
+                            <button type="button" id="saveSocietyLimitsBtn">Save vehicle limits</button>
+                        </div>
+                        <hr>
+                        <h3>🏘️ Society-wide vehicle limit</h3>
+                        <label for="maxTotalVehiclesInput">Maximum total vehicles in this society</label>
+                        <input type="number" id="maxTotalVehiclesInput" min="0" max="1000000" step="1" placeholder="No limit" disabled>
+                        <p class="note small" id="maxTotalVehiclesHint">Leave blank for no society-wide limit. Zero blocks new vehicles; existing vehicles can still be edited.</p>
+                        <div class="form-actions">
+                            <button type="button" id="saveTotalVehiclesBtn" disabled>Save society-wide limit</button>
+                        </div>
+                        <hr>
+                        <h3>🏠 Flat numbers</h3>
+                        <label for="flatsInput">Flat numbers or names (one per line, or separated by commas)</label>
+                        <textarea id="flatsInput" disabled placeholder="A1-101&#10;A1-102&#10;B1-101" rows="3"></textarea>
+                        <p class="note small">Leave the list empty to let residents and admins type a flat number or name. Put names containing commas in double quotes.</p>
+                        <label for="flatCsvFile">Upload flat numbers or names (CSV)</label>
+                        <input type="file" id="flatCsvFile" disabled accept=".csv,text/csv">
+                        <a class="btn btn-secondary btn-sm" href="data:text/csv;charset=utf-8,FlatNumber%2FName%0AA1-101%0AA1-102%0A" download="flat-numbers-template.csv">Download CSV template</a>
+                        <p class="note small" id="flatCsvStatus" aria-live="polite">The CSV replaces the list in the editor; review it and select Save flat numbers to apply it. Replace the example rows in the template.</p>
+                        <div class="form-actions">
+                            <button type="button" id="saveFlatsBtn" disabled>Save flat numbers</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="card card-danger" aria-labelledby="dangerTitle" data-section="danger">
+                <h2 class="section-heading" id="dangerTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="dangerBody">Danger zone</button></h2>
+                <div class="section-body" id="dangerBody" hidden>
+                    <p class="muted small">These actions permanently remove data.</p>
+                    <div class="form-actions">
+                        <button type="button" id="openDataDeleteBtn" class="btn btn-secondary">Bulk data delete</button>
+                        <button type="button" id="openAccountDeleteBtn" class="btn btn-danger">Delete full account</button>
+                    </div>
                 </div>
             </section>
         </div>

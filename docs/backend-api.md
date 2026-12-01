@@ -137,6 +137,11 @@ change flat are counted as `rejected` with a reason. The response is the report
 the admin portal renders: `{ total, added, updated, repeat, rejected, changes[], errors[] }`.
 Up to 2000 rows per request.
 
+Added and updated vehicles store `flatLower` (the flat name, trimmed and in
+lower case), the key the flat lookups query by. Imports did not write it
+before, so a society whose vehicles were imported after its last
+`migrate-society` run needs one more run (see "Resident vehicle entry" below).
+
 ## Sign-in eligibility (public)
 
 ```
@@ -149,6 +154,16 @@ can refuse a stranger **before** Firebase creates a session. Rules:
 
 - Reads Firestore `admins` then `guards`; disabled / inactive records never count,
   and an address with ambiguous legacy admin records returns `null`.
+- An email is never both an admin and a guard (`POST /api/guards` refuses an
+  admin's email), so the first record found decides. Each lookup reads
+  `admins/{email}`, then `guards/{email}` (the lowercase email as the document
+  ID): one read for an admin, two for a guard. Only when neither exists does it
+  look for older records saved under another key (the email as first typed, in
+  mixed case), through an index of such records. The index is built from one
+  read of each collection and reused until the API writes to that collection
+  or 10 minutes pass. So only an email that is neither (a stranger, a typo)
+  can cause a collection read. The same lookup backs the membership check on
+  every staff request (see "Guard portal" below for what that costs).
 - `null` is also the answer for an unknown address and for an internal failure,
   so the response cannot be used to tell "no account" from "lookup broke".
 - Rate-limited by the sign-in limiter (30 per 15 min per IP), `Cache-Control:
@@ -164,11 +179,126 @@ admin, not a guard…"*. A failed lookup says so instead of claiming the email i
 invalid, and a post-sign-in membership failure still signs the user out with the
 same message.
 
+## Guard portal (guard.html)
+
+```
+GET /api/guards?email=<own email>     (guard token)  → [{ id, email, name, name_lower, phone, society, societyId }]
+GET /api/guards?societyId=<id>        (staff token)  → the society's guards, same shape
+PATCH /api/societies/:societyId/active-guard  { activeGuardName, activeGuardPhone }
+GET /api/vehicles?societyId=<id>&vehicleNumber=<plate>
+POST /api/guards  { society, email, name, phone }   (admin token, admin portal)
+  → 409 { code: "email-is-admin" } when an admin record uses that email
+```
+
+`POST /api/guards` refuses an email that any admin record uses (active or not,
+including older mixed-case records), because the membership check stops at the
+first record it finds. The admin portal shows the server's message instead of
+"Guard saved successfully!".
+
+- After signing in, the page asks only for the guard's own record. The server
+  answers it from the record its membership check has just read, so it costs
+  no extra reads. Before, it read the society by name (every society) and the
+  society's whole guard list.
+- Every entry carries `societyId`, and the page names the society by id in
+  later requests: an id is one document read, a display name means searching
+  every society. Older servers without `societyId` still work; the page then
+  falls back to the name.
+- The guard list behind **Start your shift** is fetched when that card is first
+  opened (once per sign-in), not at every sign-in.
+- Membership checks reuse the answer "this email has no admin record" for up to
+  a minute and the older-keyed record index for up to 10 minutes (see "Sign-in
+  eligibility"). A found record is still re-read every 5 seconds, so disabling
+  or deleting a staff record takes effect as quickly as before.
+- A staff record added through the portals counts at once. Records added by
+  hand in the Firebase console can take a little longer, when the lowercase
+  email is the document ID: a guard up to 5 seconds, an admin up to a minute.
+  Under any other document ID, either can take up to 10 minutes.
+
+## Home page and society screen (index.html)
+
+```
+GET /api/config                                    team phone
+GET /api/ads/global                                ads on the search screen
+GET /api/societies/verify?name=<typed name>        → { id, name, flatList, ... } or 404
+GET /api/societies/<id>/active-guard               guard on duty
+GET /api/ads/local/<id>                            the society's ads
+GET /api/notices/<id>                              today's notice, or 404 when there is none
+GET /api/vehicles?societyId=<id>&vehicleNumber=<plate>
+```
+
+- Opening the page asks only for `/config` and `/ads/global` (the screen for a
+  saved session skips `/ads/global`).
+- The page keeps the `id` that `/societies/verify` returns (`savedSocietyId`;
+  the name stays in `savedSocietyName`) and names the society by it in every
+  later request, so each one reads that one document. `facility.html` reads the
+  same key, and the notice link carries the id. `entry.html` shows its
+  `societyId` parameter as the society's name, so that link still gets the name;
+  the page then finds the id in the saved session (see below).
+- Every route still accepts a display name or alias: older copies of the page
+  (the Android app until it is rebuilt, a session saved by the old page) and
+  `entry.html` send names. A name no longer costs a read of every society on
+  each request: the server keeps an index of names to ids, built from one read
+  of `societies` and reused for an hour, and then reads the society by id. A
+  name it does not know (a society added or renamed by hand in the Firebase
+  console) rebuilds the index at most once a minute, so such a society can be
+  searched for within a minute, as before.
+- A failed guard request is not sent again by name.
+- `/ads/local/<id>` looks for the society's ads document in the order it always
+  did: the lower-case identifier as a document id, then a document whose id
+  matches it ignoring case (documents written by `greet.html` keep the display
+  casing, such as `ads/Aangan`), then the society's other names, so a document
+  keyed by its name is found from its id as well.
+
+How fresh each answer is (all on top of the browser's own cache, where set):
+
+| Answer | Server keeps it | Browser keeps it |
+| --- | --- | --- |
+| Team phone (`/config`) | 10 min; the master portal's change shows at once on the server that saved it | 60 s |
+| Search-screen ads (`/ads/global`, edited only in the console) | 5 min | 5 min |
+| App version policy (`/app-version`) | 10 min | 10 min |
+| Society, guard on duty, a society's notice and ads document | 1 min; the API's own writes show at once | not cached (ads: 5 min) |
+| "This society has no ads document", the index of ad document ids for an id it does not know | 10 min (a new ads document can take that long to appear) | |
+| "No notice under an older name or field" (only made by hand in the console) | 1 hour, or until the API writes a notice | |
+
+"The API's own writes show at once" holds on the server that made the write;
+with a second server running, that one catches up within the times above.
+
 ## Resident vehicle entry (entry.html)
 
 ```
-POST /api/vehicles        { societyName, flatNumber, residentType, mobileNumber, deviceId, vehicles }
+GET  /api/societies/verify?name=<id or name>       the society's flats and vehicle limits
+GET  /api/societies/<id or name>/admin-contact     the admin's WhatsApp number
+GET  /api/vehicles?society=<id>&flatNumber=…&deviceId=…   the society's vehicles of that flat
+GET  /api/vehicles?society=<id>&vehicleNumber=…    duplicate check, one per plate
+POST /api/vehicles        { societyId, societyName, flatNumber, residentType, mobileNumber, deviceId, vehicles }
 ```
+
+The page needs one society: its flat list and its vehicle limits. It used to
+ask for `GET /api/societies`, the list of every society (a read of each one),
+and pick its own out of it. It now asks `/societies/verify` for that one
+society: by the id the society screen saved (`savedSocietyId`, used only when
+`savedSocietyName` is the society the page shows), else by the name in its
+`?societyId=` link. By id that is one document read; the answer is public, so
+no sign-in token is fetched for it, and the browser may reuse it for a minute
+(the page reloads after a successful entry). Every later request names the
+society by the id in that answer. The page still shows the name, and the
+WhatsApp messages still say it. The vehicle record stores the society's own id
+and name whichever one the request used.
+
+`GET /api/societies` is no longer used by the website. It stays for older
+copies of the page, such as one inside the Android app until it is rebuilt.
+
+Choosing a flat asks for that society's vehicles of the flat only
+(`societyId == id` and `flatLower == flat`), plus this device's link. It used
+to ask every society for the flat number and drop the others' vehicles
+afterwards. The registration's own check and the admin portal's flat search
+are narrowed the same way. A society not yet migrated still runs its
+older-record query as well, since records without `societyId` cannot be found
+any other way. Vehicles have carried `flatLower` since it was introduced,
+except bulk-imported ones: an import now writes it, and `migrate-society`
+fills in a missing value and corrects an out-of-date one. Run it once more for
+a society whose vehicles were imported after its last run, or the page cannot
+count them against the flat's allowance.
 
 This is a public write: the resident page does not require a bearer token. When
 the host page does have a Firebase session it installs `window.OWL_GET_ID_TOKEN`
@@ -216,13 +346,14 @@ typed, and a flat with no allowance left says so.
 
 ```
 GET /api/societies/:societyIdentifier/flats   (admin token, that society or master)
-→ { societyId, society, flats[], max2Wheeler, max4Wheeler, counts{ flat: { '2-Wheeler', '4-Wheeler', other } } }
+→ { societyId, society, flats[], max2Wheeler, max4Wheeler }
 ```
 
-`societies/:id/flatList`, de-duplicated and in natural order, plus the current
-per-flat vehicle counts. The admin add/edit form uses `flats` as its dropdown;
-`POST /api/vehicles` still re-validates and answers `400 Flat is not registered
-in this society.` for anything else.
+`societies/:id/flatList`, de-duplicated and in natural order. The admin add/edit
+form uses `flats` as its dropdown; `POST /api/vehicles` still re-validates and
+answers `400 Flat is not registered in this society.` for anything else. The
+response no longer carries per-flat vehicle counts: they cost three count
+queries per flat on every call and no page used them.
 
 **Per-flat allowances.** `PATCH /api/societies/:id/limits` sets
 `max2Wheeler` / `max4Wheeler` (0-100). Every vehicle write - admin edits

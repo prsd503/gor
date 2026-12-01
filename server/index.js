@@ -468,10 +468,23 @@ async function readSocietyScoped(collectionName, society, options = {}) {
 /* `notices` and `facilities` are written keyed by the society id, so that one
  * document answers the request. The legacy lookups run only when it is missing:
  * the id-shaped keys first, then the name fields only if those found nothing -
- * a society that simply has no notice must not cost four reads. */
+ * a society that simply has no notice must not cost four reads.
+ *
+ * The API never creates a legacy-shaped document, so "this society has none"
+ * is remembered for an hour, or until the API writes to the collection (only a
+ * legacy document made by hand in the console waits for the hour). A society
+ * with no notice then costs one read a minute - the id-keyed document, which
+ * is what a newly posted notice creates - instead of five or six. */
+const LEGACY_DOCUMENT_MISS_MS = 60 * 60 * 1000;
+const legacyDocumentMisses = new Map();
+
 async function readSocietyDocument(collectionName, society) {
     const primary = await db.collection(collectionName).doc(society.id).get();
     if (primary.exists && recordMatchesSociety(primary.data() || {}, primary.id, society)) return primary;
+    const missKey = `${collectionName}/${society.id}`;
+    const version = db.collectionVersion(collectionName);
+    const miss = legacyDocumentMisses.get(missKey);
+    if (miss && version !== null && miss.version === version && Date.now() - miss.at < LEGACY_DOCUMENT_MISS_MS) return null;
     // Legacy documents were often keyed by the society's display name.
     for (const key of [...new Set([society.name, ...society.aliases])].slice(0, 4)) {
         if (!key || key === society.id) continue;
@@ -479,7 +492,11 @@ async function readSocietyDocument(collectionName, society) {
         if (doc.exists && recordMatchesSociety(doc.data() || {}, doc.id, society)) return doc;
     }
     const named = await readSocietyScoped(collectionName, society, { flagKey: 'legacyDocumentsMigrated' });
-    return named.length ? named[0] : null;
+    if (named.length) return named[0];
+    // Keyed by real society ids only, so the map stays as small as the list
+    // of societies. Not kept while the read cache is off.
+    if (version !== null) legacyDocumentMisses.set(missKey, { version, at: Date.now() });
+    return null;
 }
 
 async function collectVehicleSnapshots(snapshots, society) {
@@ -584,24 +601,39 @@ function flatLowerOf(value) {
 }
 
 
+/* The vehicles of one flat in one society. Every record that has `flatLower`
+ * also has `societyId`: the registration, the bulk import and the migration
+ * always write the two together. So asking for both finds exactly the records
+ * the society check used to keep from a `flatLower`-only query, without
+ * reading (and paying for) other societies' vehicles that share the flat
+ * number. Firestore answers two equality filters from its automatic
+ * single-field indexes, so no composite index is needed. */
+function societyFlatQuery(society, flatLowers) {
+    const scoped = db.collection('vehicles').where('societyId', '==', society.id);
+    return flatLowers.length === 1
+        ? scoped.where('flatLower', '==', flatLowers[0])
+        : scoped.where('flatLower', 'in', flatLowers);
+}
+
 /* One query per lookup field. `flatNumber` is matched on the normalised
- * `flatLower` field once the society is migrated (legacy free-text names used to
- * need the whole society read just to compare casing in memory). */
+ * `flatLower` field, within the society, once the society is migrated (legacy
+ * free-text names used to need the whole society read just to compare casing
+ * in memory). */
 async function getVehiclesMatchingField(society, field, values, options = {}) {
     const variants = [...new Set(values.flatMap(value => field === 'deviceId'
         ? [String(value == null ? '' : value).trim()]
         : lookupVariants(value)).filter(Boolean))];
     if (!variants.length) return [];
-    let queryField = field;
-    let lookup = variants;
+    let query;
     if (field === 'flatNumber' && options.migrated) {
-        queryField = 'flatLower';
-        lookup = [...new Set(values.map(flatLowerOf).filter(Boolean))];
-        if (!lookup.length) return [];
+        const flatLowers = [...new Set(values.map(flatLowerOf).filter(Boolean))];
+        if (!flatLowers.length) return [];
+        query = societyFlatQuery(society, flatLowers);
+    } else {
+        query = variants.length === 1
+            ? db.collection('vehicles').where(field, '==', variants[0])
+            : db.collection('vehicles').where(field, 'in', variants);
     }
-    const query = lookup.length === 1
-        ? db.collection('vehicles').where(queryField, '==', lookup[0])
-        : db.collection('vehicles').where(queryField, 'in', lookup);
     const snapshot = await query.get(options.fresh ? { fresh: true } : undefined);
     return collectVehicleSnapshots([snapshot], society);
 }
@@ -614,11 +646,11 @@ async function vehicleLookupMigration(society) {
 }
 
 /* The flat's records plus this device's link - and nothing else. The
- * normalised `flatLower` field answers the flat question in one query for every
- * society, including one that has not been migrated yet (vehicles written by
- * this API have carried the field since this change; the name-variant query
- * below still covers older documents, and only a society whose data predates it
- * in full falls back to the society-wide scan).
+ * normalised `flatLower` field answers the flat question in one query within
+ * the society, for every society, including one that has not been migrated yet
+ * (vehicles written by this API have carried the field since this change; the
+ * name-variant query below still covers older documents, and only a society
+ * whose data predates it in full falls back to the society-wide scan).
  */
 async function readResidentFlatVehicles(society, targetFlat, deviceId) {
     // Only a society with untagged legacy records needs the name-variant query
@@ -649,8 +681,10 @@ async function getVehiclesForRegistration(transaction, society, flatNumber, devi
     const flatVariants = lookupVariants(flatNumber);
     const plateVariants = [...new Set(vehicleNumbers.flatMap(lookupVariants))];
     const queries = [
+        // Only this society's vehicles of the flat: the transaction then neither
+        // reads nor holds other societies' records that share the flat number.
         migrated
-            ? db.collection('vehicles').where('flatLower', '==', flatLowerOf(flatNumber))
+            ? societyFlatQuery(society, [flatLowerOf(flatNumber)])
             : db.collection('vehicles').where('flatNumber', flatVariants.length === 1 ? '==' : 'in', flatVariants),
         ...(deviceId ? [db.collection('vehicles').where('deviceId', '==', deviceId)] : []),
         db.collection('vehicles').where('vehicleNumber', plateVariants.length === 1 ? '==' : 'in', plateVariants)
@@ -812,7 +846,8 @@ async function backfillSpinStatsSocietyIds(society) {
 // This lets the update popup work even when native attestation is still misconfigured.
 app.get('/api/app-version', async (req, res) => {
     try {
-        const snap = await db.collection('app_config').doc('appVersion').get();
+        // Same ten minutes as the browser's max-age below.
+        const snap = await db.collection('app_config').doc('appVersion').get({ ttlMs: 600000 });
         if (!snap.exists) return res.status(404).json({ error: 'Version policy not configured.' });
         const payload = buildVersionResponse(snap.data(), req.query);
         // A release policy changes on the order of weeks; a long browser and
@@ -904,9 +939,14 @@ app.post('/api/gift-codes', requireMaster, async (req, res) => {
     }
 });
 
+/* Read on every home page open. The team phone changes rarely: the master
+ * portal's update clears this cache at once on the server that saved it, and
+ * any other server (there are at most two) picks it up within ten minutes. */
+const CONFIG_CACHE_MS = 10 * 60 * 1000;
+
 app.get('/api/config', async (req, res) => {
     try {
-        const doc = await db.collection('configs').doc('owlwatcher').get();
+        const doc = await db.collection('configs').doc('owlwatcher').get({ ttlMs: CONFIG_CACHE_MS });
         if (!doc.exists) return res.status(404).json({ error: 'Config not found' });
         const data = doc.data() || {};
         return res.set('Cache-Control', 'public, max-age=60').json({ teamPhone: data.teamPhone || null });
@@ -918,35 +958,100 @@ app.get('/api/config', async (req, res) => {
  * billed request) again. "private" keeps shared caches out, since each response
  * carries a CORS header naming one site. Errors and 404s are never cached. */
 const ADS_CACHE_CONTROL = 'private, max-age=300';
+// The home page's other read. `ads/global` is edited only by hand in the
+// Firebase console, so the server keeps it as long as browsers do.
+const GLOBAL_ADS_CACHE_MS = 5 * 60 * 1000;
 
 app.get('/api/ads/global', async (req, res) => {
     try {
-        const snap = await db.collection('ads').doc('global').get();
+        const snap = await db.collection('ads').doc('global').get({ ttlMs: GLOBAL_ADS_CACHE_MS });
         const data = snap.exists ? snap.data() : {};
         const items = data.items || data.ads || [];
         res.set('Cache-Control', ADS_CACHE_CONTROL).json(Array.isArray(items) ? items : []);
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-/* Ads are stored one document per society, keyed by the society id. A resident
- * page load only needs its own document, so read that first and scan only for a
- * legacy mixed-case id. The result is cached for a minute: ads change rarely and
- * this route is hit by every page open. */
-async function findAdsDocument(requestedId) {
-    const direct = await db.collection('ads').doc(requestedId).get({ ttlMs: 60000 });
-    if (direct.exists) return direct;
+/* Ads are stored one document per society, keyed by the society id - except
+ * documents written by older pages, which keep the society's display casing
+ * ("Aangan"). The lookup keeps the order it always had - the lower-case id as
+ * a document id, then any document whose id matches it ignoring case - and
+ * then tries the society's other names, so a document keyed by the society's
+ * name is found when the page sends its id (and the other way round).
+ *
+ * The case-insensitive step uses an index of the collection's document ids
+ * (one read of the collection). A matched document is always read by id with
+ * the usual one-minute cache, so its content is as fresh as before, and the
+ * index itself is kept for an hour (or until the API writes an ad). An id the
+ * index does not know - a society with no ads, or a document added since -
+ * rebuilds it at most once every ten minutes, and "no such document" for the
+ * direct read is kept for the same ten minutes. Before, a society with no ads,
+ * or with a mixed-case document, read the whole `ads` collection every minute.
+ * Ads are written outside the API (greet.html, the console), so a brand-new
+ * document can take up to ten minutes to appear - ads are not urgent. */
+const ADS_INDEX_CACHE_MS = 60 * 60 * 1000;
+const ADS_LOOKUP_CACHE_MS = 10 * 60 * 1000;
+let adsIdIndex = null;
+
+function isPlainDocumentId(id) {
+    return id.length > 0 && id.length <= 400 && !id.includes('/') && id !== '.' && id !== '..' && !/^__.*__$/.test(id);
+}
+
+async function adsDocumentIds(rebuild) {
+    const version = db.collectionVersion('ads');
+    if (adsIdIndex && !rebuild && adsIdIndex.version === version && Date.now() - adsIdIndex.builtAt < ADS_INDEX_CACHE_MS) {
+        return { index: adsIdIndex, docs: null };
+    }
     const snapshot = await db.collection('ads').get({ ttlMs: 60000 });
-    let matchedDoc = null;
+    const byLower = new Map();
+    const docs = new Map();
     snapshot.forEach(doc => {
-        if (!matchedDoc && doc.id.trim().toLowerCase() === requestedId) matchedDoc = doc;
+        docs.set(doc.id, doc);
+        const key = doc.id.trim().toLowerCase();
+        if (!byLower.has(key)) byLower.set(key, doc.id);
     });
-    return matchedDoc;
+    const index = { version, builtAt: Date.now(), byLower };
+    // Kept only while the read cache is on; `docs` goes only to this caller.
+    adsIdIndex = version === null ? null : index;
+    return { index, docs };
+}
+
+async function adsDocumentIn({ index, docs }, keys) {
+    for (const key of keys) {
+        const id = index.byLower.get(key);
+        if (!id) continue;
+        if (docs) return docs.get(id) || null;
+        const doc = await db.collection('ads').doc(id).get({ ttlMs: 60000 });
+        if (doc.exists) return doc;
+    }
+    return null;
+}
+
+async function adsDocumentMatching(keys) {
+    const first = await adsDocumentIds(false);
+    const found = await adsDocumentIn(first, keys);
+    if (found || first.docs || Date.now() - first.index.builtAt < ADS_LOOKUP_CACHE_MS) return found;
+    return adsDocumentIn(await adsDocumentIds(true), keys);
+}
+
+/* `bySociety`: the identifier names a society (the resident screen sends its
+ * id; older pages and greet.html send its name). */
+async function findAdsDocument(requested, { bySociety = false } = {}) {
+    const lower = String(requested == null ? '' : requested).trim().toLowerCase();
+    if (!isPlainDocumentId(lower)) return null;
+    const direct = await db.collection('ads').doc(lower).get({ ttlMs: 60000, missTtlMs: ADS_LOOKUP_CACHE_MS });
+    if (direct.exists) return direct;
+    const matched = await adsDocumentMatching([lower]);
+    if (matched || !bySociety) return matched;
+    // Usually free: the screen's other requests have just read this society.
+    const society = await authorization.resolveSociety(String(requested).trim()).catch(() => null);
+    if (!society) return null;
+    const names = [...new Set(society.aliases.map(alias => alias.trim().toLowerCase()))].filter(key => key && key !== lower);
+    return names.length ? adsDocumentMatching(names) : null;
 }
 
 app.get('/api/ads/local/:deviceId', async (req, res) => {
     try {
-        const requestedId = req.params.deviceId.trim().toLowerCase();
-        const matchedDoc = await findAdsDocument(requestedId);
+        const matchedDoc = await findAdsDocument(req.params.deviceId, { bySociety: true });
         if (!matchedDoc) return res.set('Cache-Control', ADS_CACHE_CONTROL).status(200).json([]);
         const data = matchedDoc.data();
         let items = [];
@@ -1065,6 +1170,19 @@ app.get('/api/guards', requireStaff, async (req, res) => {
         if (membership.role === 'guard' && email && email !== membership.email) {
             return res.status(403).json({ error: 'Guards may only view their own membership.', code: 'self-only' });
         }
+        // A guard asking for their own record (the guard portal does this right
+        // after signing in): the membership check has just read that record,
+        // so answer from it instead of reading the society's whole guard list.
+        if (membership.role === 'guard' && email && !req.query.society && !req.query.societyId && !req.query.name_lower) {
+            const own = await db.collection('guards').doc(membership.membershipId).get({ ttlMs: 5000 });
+            if (!own.exists) return res.json([]);
+            const data = own.data() || {};
+            return res.json([{
+                id: own.id, email: data.email || own.id, name: data.name || '',
+                name_lower: data.name_lower || normalizeAuthValue(data.name), phone: data.phone || '',
+                society: membership.societyName, societyId: membership.societyId
+            }]);
+        }
 
         let society = null;
         if (requested) {
@@ -1104,7 +1222,10 @@ app.get('/api/guards', requireStaff, async (req, res) => {
             return {
                 id: doc.id, email: data.email || doc.id, name: data.name || '',
                 name_lower: data.name_lower || normalizeAuthValue(data.name), phone: data.phone || '',
-                society: society ? society.name : (data.society || data.societyName || '')
+                society: society ? society.name : (data.society || data.societyName || ''),
+                // Pages pass this back instead of the name: a society id is one
+                // document read, a name means searching every society.
+                societyId: society ? society.id : (data.societyId || '')
             };
         });
         return res.json(guards);
@@ -1386,29 +1507,17 @@ app.get('/api/societies/:societyIdentifier/flats', requireAdminForSociety(req =>
         const society = req.authorizedSociety;
         const flats = [...new Set(publicSociety(society).flatList.map(flat => String(flat).trim()).filter(Boolean))]
             .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
-        // Per-flat counts only need the number of documents, so they are aggregate
-        // counts (billed per thousand) instead of reading the whole registry twice.
-        const counts = {};
-        for (const flat of flats) {
-            const byType = { '2-Wheeler': 0, '4-Wheeler': 0, other: 0 };
-            const forFlat = db.collection('vehicles').where('flatNumber', '==', flat);
-            const [two, four, total] = await Promise.all([
-                forFlat.where('vehicleType', '==', '2-Wheeler').count(),
-                forFlat.where('vehicleType', '==', '4-Wheeler').count(),
-                forFlat.count()
-            ]);
-            byType['2-Wheeler'] = two;
-            byType['4-Wheeler'] = four;
-            byType.other = Math.max(0, total - two - four);
-            counts[flat] = byType;
-        }
+        // Only the list itself. The response used to carry per-flat vehicle
+        // counts: three uncached count queries per flat, each billed at least
+        // one read (about 600 reads per call for a 200-flat society), counting
+        // other societies' flats of the same name too, and shown by no page.
+        // POST /api/vehicles still enforces the per-flat allowances.
         return res.set('Cache-Control', 'private, no-store').json({
             societyId: society.id,
             society: society.name,
             flats,
             max2Wheeler: Number.isInteger((society.data || {}).max2Wheeler) ? society.data.max2Wheeler : null,
-            max4Wheeler: Number.isInteger((society.data || {}).max4Wheeler) ? society.data.max4Wheeler : null,
-            counts
+            max4Wheeler: Number.isInteger((society.data || {}).max4Wheeler) ? society.data.max4Wheeler : null
         });
     } catch (_) { return res.status(503).json({ error: 'Flat numbers could not be loaded.' }); }
 });
@@ -2050,8 +2159,11 @@ app.get('/api/contest/spinstats', requireMaster, async (req, res) => {
 const MIGRATED_COLLECTIONS = ['vehicles', 'bookings', 'guards', 'admins'];
 
 /* `pending` for vehicles covers two kinds of record: legacy documents with no
- * `societyId`, and this society's documents that predate `flatLower` (both need
- * a write before the flat-scoped query can be trusted). */
+ * `societyId`, and this society's documents whose `flatLower` is missing or no
+ * longer matches the flat (both need a write before the flat-scoped query can
+ * be trusted). Bulk imports did not write `flatLower` before it was added there,
+ * and an import that moved a vehicle to another flat left the old value, so
+ * running this again repairs such records. */
 async function migrateSocietyLegacyRecords(society) {
     const aliases = new Set(society.aliases.map(normalizeAuthValue).filter(Boolean));
     const updated = {};
@@ -2064,10 +2176,10 @@ async function migrateSocietyLegacyRecords(society) {
         const pending = snapshot.docs.filter(doc => {
             const data = doc.data() || {};
             if (data.societyId) {
-                // Already scoped: only a vehicle still missing its normalised
-                // flat name needs writing.
+                // Already scoped: only a vehicle whose normalised flat name is
+                // missing or out of date needs writing.
                 return collectionName === 'vehicles' && data.societyId === society.id &&
-                    Boolean(data.flatNumber) && data.flatLower === undefined;
+                    Boolean(data.flatNumber) && data.flatLower !== flatLowerOf(data.flatNumber);
             }
             return [data.societyName, data.society].some(value => aliases.has(normalizeAuthValue(value)));
         });
@@ -2173,6 +2285,12 @@ app.post('/api/guards', requireAdminForSociety(req => requestedSociety(req)), as
         const society = req.authorizedSociety;
         const docId = String(targetDocId || normalizedEmail).trim();
         if (!docId || docId.length > 180 || docId.includes('/')) return res.status(400).json({ error: 'Invalid guard record ID.' });
+        // An email is never both an admin and a guard: the membership check
+        // stops at the first record it finds (lib/authorization.js), so a
+        // guard record must not reuse an admin's email.
+        if (await authorization.hasAdminRecord(normalizedEmail)) {
+            return res.status(409).json({ error: 'This email belongs to a society admin. Use a different email for the guard.', code: 'email-is-admin' });
+        }
         const ref = db.collection('guards').doc(docId);
         const existing = await ref.get({ fresh: true });
         if (existing.exists && !recordMatchesSociety(existing.data() || {}, existing.id, society)) {

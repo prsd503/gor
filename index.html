@@ -569,6 +569,10 @@
 
     const modal = document.getElementById("resultModal");
     let currentSociety = "";
+    // The society's document id, as returned by /societies/verify. Every
+    // request on the society screen names the society by it, so the API reads
+    // that one document instead of matching a display name against them all.
+    let currentSocietyId = "";
     let guardUnsubscribe = null;
     let adInterval = null;
     let globalAdInterval = null;
@@ -895,10 +899,9 @@
         
         try {
             const headers = await getAuthHeaders();
-            let listRes = await fetch(`${API_BASE_URL}/societies/${encodeURIComponent(societyIdOrName)}/active-guard`, { headers });
-            if (!listRes.ok && currentSociety && currentSociety !== societyIdOrName) {
-                listRes = await fetch(`${API_BASE_URL}/societies/${encodeURIComponent(currentSociety)}/active-guard`, { headers });
-            }
+            // One request: the id came from the server, so asking again by
+            // name could only repeat the same answer.
+            const listRes = await fetch(`${API_BASE_URL}/societies/${encodeURIComponent(societyIdOrName)}/active-guard`, { headers });
 
             if (listRes.ok) {
                 const resultData = await listRes.json();
@@ -1162,19 +1165,23 @@
 
     function showSearchScreen(societyName, societyId) {
         currentSociety = societyName;
+        // A session saved by an older version of this page holds the name in
+        // both keys; the API accepts a name too, so it keeps working.
+        currentSocietyId = societyId || societyName;
         document.getElementById("society-verification").style.display = "none";
         document.getElementById("vehicle-search").style.display = "block";
         document.getElementById("displaySocietyName").innerText = currentSociety;
 
         document.getElementById("factlityPage").href = "facility.html";
-        document.getElementById("addVehiclePageBtn").href = `entry.html?societyId=${encodeURIComponent(societyId)}`;
+        // entry.html shows this value as the society's name, so it gets the name.
+        document.getElementById("addVehiclePageBtn").href = `entry.html?societyId=${encodeURIComponent(societyName)}`;
 
         updateAdLinks(societyName);
         if (globalAdInterval) clearInterval(globalAdInterval);
         
-        setupGuard(societyId || societyName);
-        loadAds(societyId || societyName);
-        loadNoticeBoard(societyId || societyName); 
+        setupGuard(currentSocietyId);
+        loadAds(currentSocietyId);
+        loadNoticeBoard(currentSocietyId);
     }
 
     function clearSocietySession() {
@@ -1186,6 +1193,7 @@
         if (adInterval) clearInterval(adInterval);
         clearTimeout(noticeRefreshTimer);
         currentSociety = "";
+        currentSocietyId = "";
         document.getElementById("vehicleInput").value = "";
         document.getElementById("societyInput").value = "";
         document.getElementById("vehicle-search").style.display = "none";
@@ -1205,12 +1213,14 @@
             if (response.ok) {
                 const match = await response.json();
                 const serverName = match.name || match.id || inputRaw;
+                // The id, not the name: requests by id cost the API one read.
+                const serverId = match.id || serverName;
                 
                 localStorage.setItem("savedSocietyName", serverName);
-                localStorage.setItem("savedSocietyId", serverName); 
+                localStorage.setItem("savedSocietyId", serverId);
                 localStorage.setItem("societyLoginTime", Date.now().toString());
                 
-                showSearchScreen(serverName, serverName); 
+                showSearchScreen(serverName, serverId);
             } else if (response.status === 404) {
                 showModal("<p>Request your society/group to enroll in Owl Watcher Vehicle Management</p>");
             } else {
@@ -1227,7 +1237,7 @@
         
         try {
            const headers = await getAuthHeaders();
-           const response = await fetch(`${API_BASE_URL}/vehicles?societyName=${encodeURIComponent(currentSociety)}&vehicleNumber=${encodeURIComponent(vNum)}`, { headers });
+           const response = await fetch(`${API_BASE_URL}/vehicles?societyId=${encodeURIComponent(currentSocietyId || currentSociety)}&vehicleNumber=${encodeURIComponent(vNum)}`, { headers });
 
            if (!response.ok) throw new Error(`Server responded with status ${response.status}`);
 

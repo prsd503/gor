@@ -17,7 +17,7 @@ async function startApi(t, options = {}) {
     const file = path.join(dir, 'db.json');
     const db = createLocalStore({ file });
     await db.collection('societies').doc('aangan').set({
-        name: 'Aangan', flatList: ['A1-103', 'A1-104', 'B2-201'],
+        name: 'Aangan', flatList: options.flatList || ['A1-103', 'A1-104', 'B2-201'],
         max4Wheeler: options.max4 === undefined ? 1 : options.max4,
         max2Wheeler: options.max2 === undefined ? 2 : options.max2
     });
@@ -65,7 +65,8 @@ async function startApi(t, options = {}) {
     const { token } = await login.json();
     const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
     return {
-        db, headers, base,
+        db, headers, base, app,
+        reads: () => app.dataLayer.counters.reads,
         async get(pathname) {
             const res = await fetch(base + pathname, { headers });
             return { status: res.status, body: await res.json().catch(() => null) };
@@ -77,16 +78,21 @@ async function startApi(t, options = {}) {
     };
 }
 
-test('the flat list endpoint returns registered flats in natural order with per-flat counts', async (t) => {
-    const api = await startApi(t);
+test('the flat list endpoint returns registered flats in natural order, at a cost that does not grow with the flats', async (t) => {
+    // 103 flats, out of order and with a repeat. The endpoint used to run three
+    // count queries per flat as well (over 300 reads per call) for counts no
+    // page used.
+    const many = Array.from({ length: 100 }, (_, i) => `C-${100 - i}`);
+    const api = await startApi(t, { flatList: ['B2-201', 'A1-104', 'A1-103', 'A1-104', ...many] });
+    const before = api.reads();
     const result = await api.get('/api/societies/Aangan/flats');
+    const reads = api.reads() - before;
     assert.equal(result.status, 200, JSON.stringify(result.body));
-    assert.deepEqual(result.body.flats, ['A1-103', 'A1-104', 'B2-201']);
+    assert.deepEqual(result.body.flats, ['A1-103', 'A1-104', 'B2-201', ...many.slice().reverse()]);
     assert.equal(result.body.max4Wheeler, 1);
     assert.equal(result.body.max2Wheeler, 2);
-    assert.equal(result.body.counts['A1-103']['4-Wheeler'], 1);
-    assert.equal(result.body.counts['A1-103']['2-Wheeler'], 1);
-    assert.equal(result.body.counts['A1-104']['2-Wheeler'], 1);
+    assert.equal('counts' in result.body, false, 'no per-flat counts');
+    assert.ok(reads <= 4, `the flat list cost ${reads} reads`);
 });
 
 test('an admin add is refused when the flat is already at its 4-wheeler limit', async (t) => {
@@ -205,6 +211,11 @@ function loadAdmin(t, { isMaster = true, flats = ['A1-103', 'A1-104', 'B2-201'] 
     window.fetch = async (url, options = {}) => {
         const parsed = new URL(String(url), window.location.href);
         calls.push({ pathname: parsed.pathname, body: options.body ? JSON.parse(options.body) : null, method: options.method || 'GET' });
+        // A test may answer a request itself, e.g. by sending it to the real API.
+        if (window.__forward) {
+            const forwarded = await window.__forward(parsed, options);
+            if (forwarded) return forwarded;
+        }
         if (parsed.pathname.endsWith('/admins/verify-society')) return { ok: true, json: async () => ({ exists: true }) };
         if (parsed.pathname.endsWith('/societies/Aangan') || parsed.pathname.endsWith('/societies/Bloom')) {
             if (window.__flatLoadReject) return { ok: false, status: 503, json: async () => ({ error: 'Failed' }) };
@@ -384,13 +395,19 @@ test('invalid CSV leaves the existing flat editor unchanged and reports the prob
 });
 
 
-test('switching society loads its own flat list and a failed load cannot overwrite it', async t => {
+test('switching society clears the closed flat list editor, opening it loads the new list, and a failed load cannot overwrite it', async t => {
     const { window, doc, calls } = loadAdmin(t);
     await window.OwAdminFlats.loadFlatNumbers();
     assert.match(doc.getElementById('flatsInput').value, /A1-103/);
     doc.getElementById('masterSocietyInput').value = 'Bloom';
     doc.getElementById('masterSaveSocietyBtn').click();
     await new Promise(resolve => setTimeout(resolve, 100));
+    // The bulk card is closed: nothing is fetched for Bloom yet, and Aangan's
+    // list is cleared so it can never be saved over Bloom's.
+    assert.equal(doc.getElementById('flatsInput').value, '');
+    assert.equal(doc.getElementById('saveFlatsBtn').disabled, true);
+    assert.equal(calls.some(call => call.pathname.endsWith('/societies/Bloom')), false);
+    await window.OwAdminSections.openSection('bulk');
     assert.equal(doc.getElementById('flatsInput').value, 'B-101');
     assert.equal(doc.getElementById('saveFlatsBtn').disabled, false);
     window.__flatLoadReject = true;
@@ -500,6 +517,50 @@ test('master form loads, validates, saves, and clears the selected society cap',
     saved = calls.filter(call => call.pathname.endsWith('/vehicle-cap')).at(-1);
     assert.equal(saved.body.maxTotalVehicles, null);
     assert.match(doc.getElementById('modalMessage').textContent, /limit updated/i);
+});
+
+test('the spin-history prune button reports how many records the server really deleted', async t => {
+    const today = require('../server/lib/notices').istDate();
+    const api = await startApi(t, {
+        role: 'master',
+        seedSpins: async (db) => {
+            // Two attempts past the 7-day retention and one from today.
+            for (const id of ['old-attempt-1', 'old-attempt-2']) {
+                await db.collection('contestAttempts').doc(id).set({ societyId: 'aangan', date: '2020-01-01', spinCount: 1, won: false });
+            }
+            await db.collection('contestAttempts').doc('todays-attempt').set({ societyId: 'aangan', date: today, spinCount: 1, won: false });
+            // One day bucket past the 5-year retention and one from today.
+            await db.collection('spinStats').doc('aangan_2015-01-01').set({ societyId: 'aangan', societyName: 'Aangan', date: '2015-01-01', spinCount: 3 });
+            await db.collection('spinStats').doc(`aangan_ist_${today}`).set({ societyId: 'aangan', societyName: 'Aangan', date: today, spinCount: 2 });
+        }
+    });
+    const { window, doc } = loadAdmin(t);
+    // The button's request goes to the real server, so the page reads the
+    // server's actual reply instead of a hand-written one.
+    window.__forward = async (parsed, options) => {
+        if (!parsed.pathname.endsWith('/maintenance/prune-spin-history')) return null;
+        const res = await fetch(api.base + parsed.pathname, { method: options.method || 'GET', headers: api.headers });
+        const body = await res.json();
+        return { ok: res.ok, status: res.status, json: async () => body };
+    };
+    const status = doc.getElementById('maintenanceStatus');
+    const button = doc.getElementById('btnPruneSpinHistory');
+    const finished = async () => {
+        for (let i = 0; i < 100 && (button.disabled || !/^(Done|Could not)/.test(status.textContent)); i += 1) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        return status.textContent;
+    };
+
+    await new Promise(resolve => setTimeout(resolve, 60));
+    button.click();
+    assert.equal(await finished(), 'Done — deleted 2 old spin attempt(s) and 1 old daily bucket(s).');
+
+    // Pressing it again finds nothing left to delete, which shows the first
+    // run really removed them (and kept today's records).
+    status.textContent = '';
+    button.click();
+    assert.equal(await finished(), 'Done — deleted 0 old spin attempt(s) and 0 old daily bucket(s).');
 });
 
 test('society limit editor is disabled if the current society could not be loaded', async t => {
