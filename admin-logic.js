@@ -1414,12 +1414,101 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    // --- Notice board editor ----------------------------------------------
+    // The boxes hold one day's notices (India time). At 12:00 am IST the notice
+    // board moves on by itself: tomorrow's notice becomes today's and the
+    // tomorrow box is emptied. The boxes follow the same rule, so a page left
+    // open overnight never saves yesterday's notices as the new day's.
+    const NOTICE_DAY_MS = 24 * 60 * 60 * 1000;
+    const NOTICE_IST_OFFSET_MS = 330 * 60 * 1000;
+    const NOTICE_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+    // day: the day the boxes are for (as the server reported it, when it did).
+    // saved: what the server holds for that day, to tell unsaved typing apart.
+    const noticeEditor = { day: "", saved: { today: "", tomorrow: "" }, timer: null };
+
+    function istDay() {
+        return new Date(Date.now() + NOTICE_IST_OFFSET_MS).toISOString().slice(0, 10);
+    }
+
+    function daysBetween(fromDay, toDay) {
+        return Math.round((Date.parse(`${toDay}T00:00:00Z`) - Date.parse(`${fromDay}T00:00:00Z`)) / NOTICE_DAY_MS);
+    }
+
+    // The server's midnight rule (effectiveNotice in server/lib/notices.js),
+    // applied `days` days later.
+    function noticesAfter(notices, days) {
+        if (!(days > 0)) return { today: notices.today, tomorrow: notices.tomorrow };
+        return { today: days === 1 ? notices.tomorrow : "", tomorrow: "" };
+    }
+
+    function noticeFields() {
+        return {
+            today: document.getElementById('todayMsg')?.value || "",
+            tomorrow: document.getElementById('tomorrowMsg')?.value || ""
+        };
+    }
+
     function setNoticeFields(todayMessage, tomorrowMessage) {
         const today = document.getElementById('todayMsg');
         const tomorrow = document.getElementById('tomorrowMsg');
         if (today) today.value = todayMessage;
         if (tomorrow) tomorrow.value = tomorrowMessage;
     }
+
+    function hasUnsavedNotices() {
+        const fields = noticeFields();
+        return fields.today !== noticeEditor.saved.today || fields.tomorrow !== noticeEditor.saved.tomorrow;
+    }
+
+    function scheduleNoticeMidnight() {
+        clearTimeout(noticeEditor.timer);
+        if (!noticeEditor.day) return;
+        const untilMidnight = NOTICE_DAY_MS - (Date.now() + NOTICE_IST_OFFSET_MS) % NOTICE_DAY_MS;
+        noticeEditor.timer = setTimeout(moveNoticesOnAfterMidnight, untilMidnight + 2000);
+    }
+
+    // Line breaks as a text box reports them, so that saved text compares equal
+    // to the same text shown in a box.
+    function asBoxText(text) {
+        return String(text || "").replace(/\r\n?/g, "\n");
+    }
+
+    // Records what the server holds for `day` and arms the move at the next midnight.
+    function rememberSavedNotices(day, notices) {
+        noticeEditor.day = NOTICE_DAY_PATTERN.test(day || "") ? day : istDay();
+        noticeEditor.saved = { today: asBoxText(notices.today), tomorrow: asBoxText(notices.tomorrow) };
+        scheduleNoticeMidnight();
+    }
+
+    function showSavedNotices(day, notices) {
+        setNoticeFields(notices.today, notices.tomorrow);
+        rememberSavedNotices(day, notices);
+    }
+
+    // Untouched boxes move on at midnight exactly as the notice board does, with
+    // no request. Boxes with unsaved typing are left alone: the server refuses to
+    // save them for the new day, and saveNotices() moves them on then.
+    function moveNoticesOnAfterMidnight() {
+        if (!noticeEditor.day) return;
+        const days = daysBetween(noticeEditor.day, istDay());
+        if (days > 0 && !hasUnsavedNotices()) {
+            showSavedNotices(istDay(), noticesAfter(noticeEditor.saved, days));
+        } else {
+            scheduleNoticeMidnight();
+        }
+    }
+
+    function resetNoticeEditor() {
+        clearTimeout(noticeEditor.timer);
+        noticeEditor.day = "";
+        noticeEditor.saved = { today: "", tomorrow: "" };
+        setNoticeFields("", "");
+    }
+
+    // A phone that slept through midnight runs late timers only after it wakes.
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') moveNoticesOnAfterMidnight();
+    });
 
     // Resolves to true when the notices were loaded. A society that has never
     // saved a notice answers 404, which just means both fields are empty.
@@ -1429,14 +1518,100 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const res = await authenticatedFetch(`${API_BASE_URL}/notices/${society}`);
             if (!res.ok && res.status !== 404) return false;
-            const data = res.ok ? await res.json() : {};
+            const data = await res.json().catch(() => ({}));
             // The master switched society meanwhile; that society's load fills the fields.
             if (society !== assignedSociety) return true;
-            setNoticeFields(data.todayMessage || "", data.tomorrowMessage || "");
+            showSavedNotices(data.date, res.ok
+                ? { today: data.todayMessage || "", tomorrow: data.tomorrowMessage || "" }
+                : { today: "", tomorrow: "" });
             return true;
         } catch (err) {
             console.error("Failed loading notice data:", err);
             return false;
+        }
+    }
+
+    // Why the server refused, in the admin's terms. Every refusal from the API
+    // carries its reason; only an expired sign-in needs saying differently.
+    function noticeRefusal(res, data) {
+        if (res.status === 401) return "Your sign-in has expired: sign out, sign in again and retry.";
+        return data.error || `The server answered with error ${res.status}.`;
+    }
+
+    async function saveNotices(button) {
+        const society = assignedSociety;
+        if (!society) return window.showModal("Your admin account is not assigned to a society yet.");
+        const fields = noticeFields();
+        button.disabled = true;
+        try {
+            let res;
+            try {
+                res = await authenticatedFetch(`${API_BASE_URL}/notices/${society}`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        todayMessage: fields.today,
+                        tomorrowMessage: fields.tomorrow,
+                        forDate: noticeEditor.day || istDay()
+                    })
+                });
+            } catch (err) {
+                console.error("Saving notices failed:", err);
+                // A request that gave up waiting may still have been saved.
+                window.showModal("Could not reach the server, so the notices may not have been saved. Check your internet connection and press Update notices again.");
+                return;
+            }
+            const data = await res.json().catch(() => ({}));
+            const sameSociety = society === assignedSociety;
+            if (res.ok) {
+                if (sameSociety) rememberSavedNotices(data.date, fields);
+                window.showModal("Notices updated successfully!");
+                return;
+            }
+            if (res.status === 409 && data.code === 'notice-day-changed' && sameSociety) {
+                // Midnight passed while the admin was typing. Nothing was saved:
+                // move the typed notices on a day, as the notice board did, and
+                // let the admin check them before saving again.
+                const serverDay = NOTICE_DAY_PATTERN.test(data.date || "") ? data.date : istDay();
+                const days = noticeEditor.day ? daysBetween(noticeEditor.day, serverDay) : NaN;
+                if (days === 1) {
+                    const moved = noticesAfter(fields, 1);
+                    setNoticeFields(moved.today, moved.tomorrow);
+                }
+                // What the server shows for the new day: the saved notices moved on.
+                rememberSavedNotices(serverDay, noticesAfter(noticeEditor.saved, days));
+                window.showModal(days === 1
+                    ? "It's past midnight, so the notices have moved on a day, as on the notice board: Tomorrow's notice is now in Today's notice. Nothing was saved yet. Check both boxes, then press Update notices again."
+                    : "The day has changed since these notices were opened. Nothing was saved yet. Check both boxes, then press Update notices again.");
+                return;
+            }
+            window.showModal(`The notices were not saved. ${noticeRefusal(res, data)}`);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function clearNotices(button) {
+        const society = assignedSociety;
+        if (!society) return window.showModal("Your admin account is not assigned to a society yet.");
+        button.disabled = true;
+        try {
+            let res;
+            try {
+                res = await authenticatedFetch(`${API_BASE_URL}/notices/${society}`, { method: 'DELETE' });
+            } catch (err) {
+                console.error("Clearing notices failed:", err);
+                window.showModal("Could not reach the server, so the notices may not have been cleared. Check your internet connection and try again.");
+                return;
+            }
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                window.showModal(`The notices were not cleared. ${noticeRefusal(res, data)}`);
+                return;
+            }
+            if (society === assignedSociety) showSavedNotices(data.date, { today: "", tomorrow: "" });
+            window.showModal("Notice deleted.");
+        } finally {
+            button.disabled = false;
         }
     }
 
@@ -1497,7 +1672,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // the master's controls, jobs and spin counts) fetch nothing until a
     // button inside them is pressed.
     registerSection('vehicleForm', { load: loadSocietyFlats, reset: resetFlatOptions });
-    registerSection('notices', { load: loadNoticeData, reset: () => setNoticeFields('', '') });
+    registerSection('notices', { load: loadNoticeData, reset: resetNoticeEditor });
     registerSection('facilityNames', {
         load: async () => Boolean(await loadFacilitiesDropdown()),
         reset: () => ['F1', 'F2', 'F3', 'F4', 'F5'].forEach(fId => {
@@ -1673,23 +1848,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('logoutBtn')?.addEventListener('click', () => signOut(auth));
 
-    document.getElementById('postNoticeBtn')?.addEventListener('click', async () => {
-        await authenticatedFetch(`${API_BASE_URL}/notices/${assignedSociety}`, {
-            method: 'POST',
-            body: JSON.stringify({
-                todayMessage: document.getElementById('todayMsg').value,
-                tomorrowMessage: document.getElementById('tomorrowMsg').value
-            })
-        });
-        window.showModal("Notices updated successfully!");
-    });
-
-    document.getElementById('deleteNoticeBtn')?.addEventListener('click', async () => {
-        await authenticatedFetch(`${API_BASE_URL}/notices/${assignedSociety}`, { method: 'DELETE' });
-        document.getElementById('todayMsg').value = "";
-        document.getElementById('tomorrowMsg').value = "";
-        window.showModal("Notice deleted.");
-    });
+    document.getElementById('postNoticeBtn')?.addEventListener('click', e => saveNotices(e.currentTarget));
+    document.getElementById('deleteNoticeBtn')?.addEventListener('click', e => clearNotices(e.currentTarget));
 
     window.updateFacilityName = async (fId) => {
         const newName = document.getElementById(`name_${fId}`).value.trim();
