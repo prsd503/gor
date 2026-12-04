@@ -282,10 +282,10 @@
                 <h2 class="section-heading" id="noticeAdminTitle"><button type="button" class="section-toggle" aria-expanded="false" aria-controls="noticesBody">📢 Notice board</button></h2>
                 <div class="section-body" id="noticesBody" hidden>
                     <label for="todayMsg">Today's notice</label>
-                    <textarea id="todayMsg" placeholder="Visible now..." rows="3"></textarea>
+                    <textarea id="todayMsg" placeholder="Visible now..." rows="3" maxlength="5000"></textarea>
                     <label for="tomorrowMsg">Tomorrow's notice</label>
-                    <textarea id="tomorrowMsg" placeholder="Set for tomorrow..." rows="3"></textarea>
-                    <p class="note">Tomorrow’s notice becomes today’s notice at 12:00 am IST (midnight); the tomorrow field is then cleared.</p>
+                    <textarea id="tomorrowMsg" placeholder="Set for tomorrow..." rows="3" maxlength="5000"></textarea>
+                    <p class="note">Tomorrow’s notice becomes today’s notice at 12:00 am IST (midnight); the tomorrow field is then cleared. Each notice can be up to 5,000 characters.</p>
                     <p class="note note-warning">⚠️ Publicly visible. Do not upload personal data.</p>
                     <div class="form-actions">
                         <button type="button" id="postNoticeBtn">Update notices</button>

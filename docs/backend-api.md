@@ -364,6 +364,41 @@ first." }`. A society that has never set limits keeps the defaults 1 / 2. An
 edit that keeps the same plate on the same flat and type is never blocked by an
 already-full flat.
 
+## Notice board (admin login)
+
+```
+GET    /api/notices/<id>   → { societyName, date, todayMessage, tomorrowMessage }, or 404 { error, date }
+POST   /api/notices/<id>   { todayMessage, tomorrowMessage, forDate }  → { success: true, date }
+DELETE /api/notices/<id>   → { success: true, date }
+```
+
+- **Nothing runs at midnight.** A society's notice is stored with the day (IST)
+  it was saved. Every `GET` compares that day with today in India
+  (`effectiveNotice` in `server/lib/notices.js`): one day later, tomorrow's
+  notice is answered as today's and tomorrow is empty; two or more days later
+  both are empty. `date` in every reply is the server's current day in India.
+  The stored document changes only when an admin saves or clears, or the master
+  presses *Shift daily notices* (which only makes the stored copies match).
+- `POST` and `DELETE` need an admin of that society (or the master). Refusals
+  carry `{ error }`, and some a `code`: `400 notice-too-long` (more than 5,000
+  characters in either box), `400` "Invalid notice fields.", `401` without a
+  valid sign-in, `403` for staff not assigned to the society, `429` from the
+  rate limit.
+- `forDate` is the day the admin page's boxes hold. If midnight (IST) has
+  passed since, the server stores nothing and answers
+  `409 { code: 'notice-day-changed', date }`: saving yesterday's boxes as they
+  are would show yesterday's "today" notice for another day. Requests without
+  `forDate` (older pages) are saved as before; a `date` field, which older pages
+  filled with the phone's own date, is accepted and ignored.
+- The admin page (`admin-logic.js`) shows the server's reason whenever a save or
+  clear is refused, and says when the server could not be reached (a request
+  that timed out may still have been saved). The boxes stop at 5,000
+  characters. At 12:00 am IST, and when a phone that slept wakes up, untouched
+  boxes move on exactly as the notice board does, without a request. Boxes with
+  unsaved typing are left alone; saving them after midnight gets the `409`, and
+  the page moves the typed notices on a day (tomorrow's into today's) and asks
+  the admin to check them and press **Update notices** again.
+
 ## Maintenance jobs (master login)
 
 The old scheduled Cloud Run job is gone; the master portal triggers each job on
@@ -373,7 +408,7 @@ chunks, and are idempotent — a timed-out run can be triggered again to continu
 
 | Route | Who | Purpose |
 | --- | --- | --- |
-| `POST /api/maintenance/notices` | master | Shift each society's tomorrow notice to today (the 12am IST rollover) |
+| `POST /api/maintenance/notices` | master | Rewrite each society's stored notice to match the 12am IST rollover. Optional: `GET /api/notices` already answers the moved-on notice |
 | `POST /api/maintenance/bookings` | master | Delete facility bookings older than 7 days |
 
 Responses: `{ "success": true, "shifted": N }` and

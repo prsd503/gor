@@ -4,6 +4,8 @@
 // calendar day in IST, starting at midnight.
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+// Longest notice the API stores, per box. The admin page's boxes stop here too.
+const NOTICE_MAX_LENGTH = 5000;
 function istDate(now = new Date()) {
     return new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
@@ -24,4 +26,4 @@ function effectiveNotice(data, now = new Date()) {
     }
     return { date: istDate(now), todayMessage, tomorrowMessage, noticeCycle: cycle, due };
 }
-module.exports = { istDate, noticeCycle, effectiveNotice };
+module.exports = { istDate, noticeCycle, effectiveNotice, NOTICE_MAX_LENGTH };

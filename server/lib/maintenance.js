@@ -1,7 +1,8 @@
 /* Background routines for the long-running MacBook/server process.
  *
- * node-cron v4 only runs in a process that stays alive. Firebase uses a
- * separate scheduled function for notice rollover.
+ * node-cron v4 only runs in a process that stays alive. On Firebase nothing
+ * runs on a timer: GET /api/notices works out the 12am IST rollover when it is
+ * read, and the master portal runs these jobs on demand (POST /api/maintenance/*).
  */
 'use strict';
 

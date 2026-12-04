@@ -60,7 +60,7 @@ const { createVehicleImport } = require('./lib/vehicle-import');
 const { createVehicleBulkDelete } = require('./lib/vehicle-bulk-delete');
 const { createLocalStore, createFieldValue } = require('./lib/local-store');
 const { createMaintenance } = require('./lib/maintenance');
-const { istDate, noticeCycle, effectiveNotice } = require('./lib/notices');
+const { istDate, noticeCycle, effectiveNotice, NOTICE_MAX_LENGTH } = require('./lib/notices');
 const { utcDate, attemptDates, isSameIstDay } = require('./lib/spin-dates');
 const { registrationLockId, totalVehicleLimit, MAX_VEHICLES } = require('./lib/vehicle-limit');
 
@@ -1397,7 +1397,8 @@ app.get('/api/notices/:societyIdentifier', async (req, res) => {
         const society = await authorization.resolveSociety(req.params.societyIdentifier);
         if (!society) return res.status(404).json({ error: 'Society not found.' });
         const noticeDoc = await getSocietyDocument('notices', society);
-        if (!noticeDoc) return res.status(404).json({ error: 'Notice not found' });
+        // `date` tells the admin page which day its empty boxes are for.
+        if (!noticeDoc) return res.status(404).json({ error: 'Notice not found', date: istDate() });
         const data = effectiveNotice(noticeDoc.data() || {});
         return res.set('Cache-Control', 'no-store').json({
             societyName: society.name,
@@ -2248,28 +2249,46 @@ app.post('/api/config', requireMaster, async (req, res) => {
     } catch (_) { return res.status(500).json({ error: 'Could not update configuration.' }); }
 });
 
+/* `date` is accepted but ignored: older admin pages send the phone's own date.
+ * `forDate` is the day (IST) whose notices the admin page's boxes hold; only
+ * the current page sends it. Each reply carries the server's current day. */
+const NOTICE_DAY = /^\d{4}-\d{2}-\d{2}$/;
 app.post('/api/notices/:societyId', requireAdminForSociety(req => req.params.societyId), async (req, res) => {
     try {
-        const { todayMessage = '', tomorrowMessage = '', date = '' } = req.body || {};
-        if (typeof todayMessage !== 'string' || todayMessage.length > 5000 ||
-            typeof tomorrowMessage !== 'string' || tomorrowMessage.length > 5000 ||
-            (date && (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)))) {
+        const { todayMessage = '', tomorrowMessage = '', date = '', forDate = '' } = req.body || {};
+        if (typeof todayMessage !== 'string' || typeof tomorrowMessage !== 'string' ||
+            (date && (typeof date !== 'string' || !NOTICE_DAY.test(date))) ||
+            (forDate && (typeof forDate !== 'string' || !NOTICE_DAY.test(forDate)))) {
             return res.status(400).json({ error: 'Invalid notice fields.' });
         }
-        const society = req.authorizedSociety;
+        if (todayMessage.length > NOTICE_MAX_LENGTH || tomorrowMessage.length > NOTICE_MAX_LENGTH) {
+            return res.status(400).json({ code: 'notice-too-long', error: 'Each notice can be at most 5,000 characters.' });
+        }
         const now = new Date();
+        const today = istDate(now);
+        // The page's boxes were filled before midnight: saving them as they are
+        // would show yesterday's "today" notice for another day and push
+        // tomorrow's back by one. Nothing is saved; the page moves the boxes on
+        // a day, as the notice board did, and lets the admin check them first.
+        if (forDate && forDate !== today) {
+            return res.status(409).json({
+                code: 'notice-day-changed', date: today,
+                error: 'Midnight has passed since these notices were opened. Check them and save again.'
+            });
+        }
+        const society = req.authorizedSociety;
         await db.collection('notices').doc(society.id).set({
             societyId: society.id, societyName: society.name,
-            todayMessage, tomorrowMessage, date: istDate(now), noticeCycle: noticeCycle(now), updatedAt: FieldValue.serverTimestamp()
+            todayMessage, tomorrowMessage, date: today, noticeCycle: noticeCycle(now), updatedAt: FieldValue.serverTimestamp()
         }, { merge: true });
-        return res.json({ success: true });
+        return res.json({ success: true, date: today });
     } catch (_) { return res.status(500).json({ error: 'Could not update the notice.' }); }
 });
 
 app.delete('/api/notices/:societyId', requireAdminForSociety(req => req.params.societyId), async (req, res) => {
     try {
         await db.collection('notices').doc(req.authorizedSociety.id).delete();
-        return res.json({ success: true });
+        return res.json({ success: true, date: istDate() });
     } catch (_) { return res.status(500).json({ error: 'Could not delete the notice.' }); }
 });
 
