@@ -613,6 +613,25 @@ a:not([class]):not([style*="background"]):not(.nav-links a):not(.fc a):active, a
 }
 .dialog-actions { display: flex; gap: 10px; margin-top: 18px; }
 .dialog-actions > * { flex: 1; }
+
+/* Forgot password dialog (password-reset.js): code step, then new password */
+.reset-dialog { text-align: left; max-height: calc(82vh - 16px); overflow-y: auto; }
+@media (max-width: 767px) { .reset-dialog { max-height: 92vh; } }
+.reset-title { margin: 0 0 10px; font-size: 1.2rem; text-align: center; }
+.reset-lead { margin: 0 0 12px; overflow-wrap: anywhere; }
+.reset-disclaimer { margin: 0 0 12px; color: var(--ow-text); }
+.reset-timer { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ow-primary-text); }
+.reset-timer.is-expired { color: var(--ow-danger); }
+.reset-dialog :where(label) { margin: 12px 0 6px; }
+/* Beats the site-wide 16px input rule: the code reads as six large digits. */
+html body .reset-dialog input.reset-otp { margin: 0; font-size: 1.6rem !important; font-weight: 700; letter-spacing: 0.45em; text-align: center; font-variant-numeric: tabular-nums; }
+.reset-field { position: relative; margin: 0 0 4px; }
+.reset-field > input { margin: 0; padding-right: 52px; }
+.reset-hint { margin: 6px 0 0; color: var(--ow-muted); font-size: 0.8rem; }
+.reset-message { margin: 10px 0 0; color: var(--ow-danger); font-size: 0.88rem; font-weight: 600; }
+.reset-message:empty { display: none; }
+.reset-message.is-info { color: var(--ow-success); }
+.reset-resend { display: flex; margin: 10px auto 0; }
 .close { position: absolute; top: 12px; right: 14px; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; color: var(--ow-muted); font-size: 24px; line-height: 1; cursor: pointer; transition: background-color 0.2s ease, color 0.2s ease, transform 0.25s var(--ow-ease); }
 @media (hover: hover) and (pointer: fine) { .close:hover { background: var(--ow-chip); color: var(--ow-text); transform: rotate(90deg); } }
 @keyframes owFade { from { opacity: 0; } to { opacity: 1; } }

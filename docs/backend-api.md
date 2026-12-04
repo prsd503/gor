@@ -179,6 +179,55 @@ admin, not a guard…"*. A failed lookup says so instead of claiming the email i
 invalid, and a post-sign-in membership failure still signs the user out with the
 same message.
 
+## Forgot password (public)
+
+*Forgot password?* on the admin and guard sign-in pages emails a 6-digit code
+(it replaced Firebase's reset link; the old `POST /api/auth/forgot-password`
+route is gone). Setup, storage and deletion are described in
+[the password reset guide](password-reset.md).
+
+```
+POST /api/auth/password-reset/request   { "email": "...", "portal": "admin" | "guard" }
+→ 200 { "success": true, "challenge": "<signed>", "expiresInSeconds": 120, "resendInSeconds": 30 }
+POST /api/auth/password-reset/verify    { "challenge": "...", "otp": "123456" }
+→ 200 { "success": true, "resetToken": "<signed>", "expiresInSeconds": 600 }
+POST /api/auth/password-reset/complete  { "resetToken": "...", "password": "8 to 128 characters" }
+→ 200 { "success": true }
+POST /api/auth/password-reset/cancel    { "challenge": "..." }
+→ 200 { "success": true, "deleted": true | false }
+```
+
+- **request** looks the address up exactly as the sign-in check does. With no
+  active staff record it answers `404 email-not-registered` "No such email id
+  exists.", and creates and sends nothing. Other answers: `409 wrong-portal`
+  (an admin on the guard page or the reverse, with `role`), `404
+  no-sign-in-account` (no Firebase user), `403 account-disabled`, `429
+  otp-recently-sent` (within 30 s, with `retryAfterSeconds`), `503
+  reset-email-not-configured` (no SMTP mailbox) and `503 otp-email-failed` (the
+  code is removed again). The code is saved on the staff record as
+  `passwordResetOtp { codeHash, challengeId, sentAt, expiresAt, attempts }`; only
+  an HMAC of the code is stored. A new code replaces the previous one.
+- **verify**: a matching, unexpired code is deleted at once and exchanged for a
+  `resetToken`. Otherwise: `400 otp-invalid` with `attemptsLeft`, `429
+  otp-too-many-attempts` (the 5th wrong code deletes it), `410 otp-expired`
+  (deleted), `410 otp-replaced` (used, cancelled or superseded), or `400
+  reset-session-invalid`.
+- **complete** sets the password with the Admin SDK, marks the email verified
+  and revokes the account's refresh tokens, which also makes the token single-use
+  (`410 reset-session-used`). Short passwords get `400 weak-password`. It needs
+  the runtime account to hold **Firebase Authentication Admin**; without it the
+  answer is `503 reset-unavailable` and the log names the role.
+- **cancel** deletes the code that this challenge created, never a newer one.
+  The dialog calls it when its countdown ends and when it is closed.
+- Every request first deletes expired codes in `admins` and `guards` (one read
+  per collection when there are none). The membership check deletes an expired
+  code on the record of whoever signs in.
+- The signed `challenge` and `resetToken` use their own key and audience, so
+  they are never accepted as API session tokens. All four routes share the
+  sign-in rate limiter (30 per 15 min per IP) and send `Cache-Control: no-store`.
+- `/api/health` reports `passwordResetEmail: true | false` (whether a mailbox
+  is configured).
+
 ## Guard portal (guard.html)
 
 ```
@@ -573,6 +622,10 @@ That request goes to `identitytoolkit.googleapis.com` and never reaches this ser
 Fix in Firebase Console → **App Check → APIs → Firebase Authentication** → set enforcement to **Unenforced/Monitor**. Keep Firestore enforced if desired. Re-enable Auth enforcement only after attestation works; see [the App Check guide](app-check.md).
 
 For the web portals, also confirm `prsd503.github.io` and `app.owlwatcher.tech` are registered domains for the reCAPTCHA v3 key used in `app.js`.
+
+*Forgot password?* does go through this server (see "Forgot password" above),
+so its errors come from the API: for example "No such email id exists." or
+"Password reset codes cannot be emailed yet".
 
 ## Validation
 

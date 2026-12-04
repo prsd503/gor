@@ -55,6 +55,13 @@ function createAuthorization(options) {
         : (membershipTtlMs > 0 ? ADMIN_MISS_CACHE_MS : 0);
     const now = typeof options.now === 'function' ? options.now : () => Date.now();
     if (!db) throw new Error('createAuthorization requires a database handle.');
+    // Told about the record that signed a staff member in (the forgot-password
+    // code deletes an expired code left on it). It can never change the answer.
+    const onStaffRecord = typeof options.onStaffRecord === 'function' ? options.onStaffRecord : null;
+    function noticeStaffRecord(collectionName, doc) {
+        if (!onStaffRecord) return;
+        try { onStaffRecord(collectionName, doc); } catch (_) { /* never affects authorization */ }
+    }
     const societyNamesOption = options.societyNamesTtlMs !== undefined ? options.societyNamesTtlMs : SOCIETY_NAMES_CACHE_MS;
     // The name index is kept only while the read cache is on (as the staff
     // index); with it off, every lookup reads afresh, as before.
@@ -257,6 +264,7 @@ function createAuthorization(options) {
             const data = master.data() || {};
             const reference = data.societyId || data.society || data.societyName;
             const society = reference ? await resolveSociety(reference) : null;
+            noticeStaffRecord('admins', master);
             return {
                 role: 'master', uid: user.uid, email, membershipId: master.id,
                 societyId: society ? society.id : null,
@@ -271,6 +279,7 @@ function createAuthorization(options) {
             if (data.disabled === true || data.active === false) return null;
             const society = await resolveSociety(data.societyId || data.society || data.societyName);
             if (!society) return null;
+            noticeStaffRecord('admins', record);
             return { role: 'admin', uid: user.uid, email, membershipId: record.id, societyId: society.id, societyName: society.name };
         }
 
@@ -280,17 +289,20 @@ function createAuthorization(options) {
         if (data.disabled === true || data.active === false) return null;
         const society = await resolveSociety(data.societyId || data.society || data.societyName);
         if (!society) return null;
+        noticeStaffRecord('guards', record);
         return { role: 'guard', uid: user.uid, email, membershipId: record.id, societyId: society.id, societyName: society.name };
     }
 
-    // Which staff role does an address have? Used by the sign-in pages to reject
-    // a non-admin / non-guard email before the password is even attempted.
-    // This is look-up only: it proves nothing, and the token-backed
-    // resolveMembership() above stays the real gate after sign-in. Records that
-    // are disabled or inactive never count, and an email with ambiguous legacy
-    // admin records fails closed. It finds records the same way as the
-    // membership check (staffRecords), so the two always agree.
-    async function lookupStaffRole(rawEmail) {
+    // The record that gives an address its staff role, as
+    // { role: 'master' | 'admin' | 'guard', collection, doc }, or null. Used by
+    // the sign-in pre-check (lookupStaffRole below) and by forgot password,
+    // which saves its code on this record. This is look-up only: it proves
+    // nothing, and the token-backed resolveMembership() above stays the real
+    // gate after sign-in. Records that are disabled or inactive never count,
+    // and an email with ambiguous legacy admin records fails closed. It finds
+    // records the same way as the membership check (staffRecords), so the two
+    // always agree.
+    async function findStaffRecord(rawEmail) {
         const email = normalize(rawEmail);
         if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
 
@@ -302,12 +314,19 @@ function createAuthorization(options) {
 
         const admins = active(records.admins);
         const master = admins.find(doc => (doc.data() || {}).isMaster === true);
-        if (master) return 'master';
-        if (admins.length === 1) return 'admin';
+        if (master) return { role: 'master', collection: 'admins', doc: master };
+        if (admins.length === 1) return { role: 'admin', collection: 'admins', doc: admins[0] };
         if (admins.length > 1) return null;
 
         const guards = active(records.guards);
-        return guards.length === 1 ? 'guard' : null;
+        return guards.length === 1 ? { role: 'guard', collection: 'guards', doc: guards[0] } : null;
+    }
+
+    // Which staff role does an address have? Used by the sign-in pages to reject
+    // a non-admin / non-guard email before the password is even attempted.
+    async function lookupStaffRole(rawEmail) {
+        const found = await findStaffRecord(rawEmail);
+        return found ? found.role : null;
     }
 
     function getMembership(req) {
@@ -362,7 +381,7 @@ function createAuthorization(options) {
         };
     }
 
-    return { resolveSociety, resolveMembership, lookupStaffRole, hasAdminRecord, requireStaff, requireMaster, requireSociety };
+    return { resolveSociety, resolveMembership, findStaffRecord, lookupStaffRole, hasAdminRecord, requireStaff, requireMaster, requireSociety };
 }
 
 module.exports = { createAuthorization, normalize };

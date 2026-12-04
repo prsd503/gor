@@ -22,6 +22,9 @@
  *   FIREBASE_PROJECT_ID   - e.g. finder-owl
  *   GOOGLE_APPLICATION_CREDENTIALS or SERVICE_ACCOUNT_JSON - Admin SDK credentials
  *   APP_CHECK_MODE        - off | monitor (default) | enforce
+ * Forgot password (6-digit code by email; see docs/password-reset.md):
+ *   SMTP_HOST, SMTP_USER, SMTP_PASS - the mailbox that sends the codes
+ *   SMTP_PORT (465 default), MAIL_FROM (defaults to SMTP_USER)
  * Quota guard:
  *   QUOTA_ACTION          - stop (default) | monitor | off
  *   QUOTA_SOURCE          - local (default) | monitoring  (monitoring = authoritative)
@@ -58,6 +61,8 @@ const { createMonitoringUsageFetcher } = require('./lib/gcp-monitoring');
 const { createDbLayer } = require('./lib/db-layer');
 const { createVehicleImport } = require('./lib/vehicle-import');
 const { createVehicleBulkDelete } = require('./lib/vehicle-bulk-delete');
+const { createMailer } = require('./lib/mailer');
+const { createPasswordReset } = require('./lib/password-reset');
 const { createLocalStore, createFieldValue } = require('./lib/local-store');
 const { createMaintenance } = require('./lib/maintenance');
 const { istDate, noticeCycle, effectiveNotice, NOTICE_MAX_LENGTH } = require('./lib/notices');
@@ -298,11 +303,32 @@ const { optionalAuth } = createAuthMiddleware({
     verifyJwt: token => jwt.verify(token, JWT_SECRET)
 });
 
-const authorization = createAuthorization({ db, authMode: AUTH_MODE });
+// Signing in also deletes an expired forgot-password code left on the staff
+// record (see lib/password-reset.js); passwordReset is created just below.
+const authorization = createAuthorization({
+    db,
+    authMode: AUTH_MODE,
+    onStaffRecord: (collectionName, doc) => passwordReset.dropExpiredCode(collectionName, doc)
+});
 const requireStaff = authorization.requireStaff;
 const requireMaster = authorization.requireMaster;
 const requireAdminForSociety = identifier => authorization.requireSociety(['admin'], identifier);
 const requireStaffForSociety = identifier => authorization.requireSociety(['admin', 'guard'], identifier);
+
+// Forgot password: a 6-digit code emailed through the SMTP mailbox in
+// server/.env (lib/mailer.js) and checked against the staff record.
+const mailer = createMailer(process.env);
+if (mailer.problem) console.warn(`[mail] ${mailer.problem} Forgot-password codes stay off until this is fixed.`);
+else if (!mailer.configured) console.warn('[mail] No SMTP mailbox is configured, so Forgot password answers that codes cannot be emailed yet (docs/password-reset.md).');
+const passwordReset = createPasswordReset({
+    db,
+    FieldValue,
+    authorization,
+    mailer,
+    secret: JWT_SECRET,
+    getAuthAdmin: AUTH_MODE === 'firebase' ? () => require('firebase-admin/auth').getAuth() : null,
+    logger: console
+});
 
 const giftCodes = createGiftCodeService({ db, FieldValue });
 const vehicleImport = createVehicleImport({ db, FieldValue });
@@ -340,6 +366,8 @@ function healthPayload() {
         target: IS_FUNCTIONS ? 'firebase-functions' : 'node',
         dataBackend: DATA_BACKEND,
         authMode: AUTH_MODE,
+        // Whether Forgot password can email its codes (an SMTP mailbox is set).
+        passwordResetEmail: mailer.configured,
         quota: {
             level: snap.level,
             draining: snap.draining,
@@ -1535,7 +1563,7 @@ app.get('/api/societies/:societyIdentifier', async (req, res) => {
     } catch (_) { return res.status(503).json({ error: 'Society could not be loaded.' }); }
 });
 
-// --- PASSWORD RESET ---
+// --- SIGN-IN PRE-CHECK AND PASSWORD RESET ---
 // Sign-in pre-check: is this address registered as a society admin or a guard?
 // Answers only the role, so the login pages can say "this email is not
 // registered as an admin/guard" before asking Firebase for a password. It
@@ -1554,25 +1582,27 @@ app.post('/api/auth/staff-role', authLimiter, async (req, res) => {
     }
 });
 
-app.post('/api/auth/forgot-password', authLimiter, async (req, res) => {
-    const generic = { success: true, message: 'If an account exists for that email, a password reset link will be sent.' };
-    const email = normalizeAuthValue(req.body && req.body.email);
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'A valid email is required.' });
-    try {
-        if (credential) {
-            const accessToken = await credential.getAccessToken();
-            await fetch('https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken.access_token}` },
-                body: JSON.stringify({ requestType: 'PASSWORD_RESET', email })
-            });
+// Forgot password by a 6-digit code emailed to the staff address (it replaced
+// Firebase's reset link). The steps, what is stored and when a code is deleted
+// are described in lib/password-reset.js and docs/password-reset.md. Unknown
+// addresses are told "No such email id exists." (the sign-in pre-check above
+// already answers which role an address has), and no code is created for them.
+function passwordResetRoute(step) {
+    return async (req, res) => {
+        res.set('Cache-Control', 'no-store');
+        try {
+            const { status, body } = await step(req.body);
+            return res.status(status).json(body);
+        } catch (error) {
+            console.error('[password-reset] Request failed:', error && error.message);
+            return res.status(503).json({ code: 'reset-unavailable', error: 'Password reset is not available right now. Please try again later or contact the Owl Watcher team.' });
         }
-        return res.status(202).json(generic);
-    } catch (_) {
-        // Fail generically as well; do not reveal whether this account exists.
-        return res.status(202).json(generic);
-    }
-});
+    };
+}
+app.post('/api/auth/password-reset/request', authLimiter, passwordResetRoute(passwordReset.request));
+app.post('/api/auth/password-reset/verify', authLimiter, passwordResetRoute(passwordReset.verify));
+app.post('/api/auth/password-reset/complete', authLimiter, passwordResetRoute(passwordReset.complete));
+app.post('/api/auth/password-reset/cancel', authLimiter, passwordResetRoute(passwordReset.cancel));
 
 // --- RESIDENT / PUBLIC WRITES ---
 // entry.html registers vehicles without an admin login; keep this reachable but
