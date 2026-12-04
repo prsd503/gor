@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const dotenv = require('dotenv');
 const { prepareFirebaseApi } = require('../server/lib/firebase-release');
+const { mailConfigProblem, mailSetupWarning } = require('../server/lib/mailer');
 
 function checkApiDeploy(root, shell = process.env) {
     const source = path.join(root, 'server');
@@ -30,6 +31,10 @@ function checkApiDeploy(root, shell = process.env) {
         }
     }
     prepareFirebaseApi(env);
+    // Forgot password emails its codes through this mailbox; half a setting
+    // would deploy a Forgot password that fails for everyone.
+    const mailProblem = mailConfigProblem(env);
+    if (mailProblem) throw new Error(mailProblem);
     // Do not accidentally upload renamed Admin SDK/ADC JSON credentials.
     function inspect(dir) {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -50,14 +55,24 @@ function checkApiDeploy(root, shell = process.env) {
     return { project: env.OWL_FIREBASE_PROJECT_ID, profile: 'firebase-full' };
 }
 
+// Settings that deploy fine but leave a feature off. Never echoes a value.
+function deployWarnings(root) {
+    const file = path.join(root, 'server', '.env');
+    if (!fs.existsSync(file)) return [];
+    const env = dotenv.parse(fs.readFileSync(file));
+    return [mailSetupWarning(env)].filter(Boolean);
+}
+
 if (require.main === module) {
     try {
-        const result = checkApiDeploy(path.resolve(__dirname, '..'));
+        const root = path.resolve(__dirname, '..');
+        const result = checkApiDeploy(root);
         console.log(`Local API preflight passed: ${result.project}, ${result.profile}, authenticated routes enabled, maintenance jobs run on demand from the master admin portal (no scheduled Function). This does not verify runtime IAM, live Monitoring, Firestore data compatibility or Firebase authentication.`);
+        for (const warning of deployWarnings(root)) console.warn(`Warning: ${warning}`);
     } catch (error) {
         console.error('API preflight failed:', error.message);
         process.exitCode = 1;
     }
 }
 
-module.exports = { checkApiDeploy };
+module.exports = { checkApiDeploy, deployWarnings };

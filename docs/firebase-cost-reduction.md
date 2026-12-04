@@ -391,11 +391,11 @@ These can bill you while all five tracked meters look healthy:
   authenticated request. It is not a Firestore read, but it is latency inside
   billed compute and a quota surface on the Auth API. Drop it unless immediate
   revocation is a requirement.
-- **`/api/auth/forgot-password`** calls `credential.getAccessToken()` and
-  identitytoolkit for *every* address, existing or not
-  (`server/index.js:1281-1291`). Rate-limit by IP and skip the call for
-  syntactically invalid addresses (it already 400s those) — and consider
-  answering 202 without calling Google at all.
+- **Forgot password** no longer calls identitytoolkit for every address: the
+  old `/api/auth/forgot-password` route is gone. `POST
+  /api/auth/password-reset/request` answers an unregistered address from the
+  staff lookup (4 reads with the index warm), and only a registered one costs a
+  code write and an email. See [the password reset guide](password-reset.md).
 - **`/api/health` and `/api/quota`** are `no-store`; `/api/health` can be
   `max-age=60`. Both are exempt from the guard, so they are pure invocation cost
   when a monitor polls them.

@@ -1,5 +1,5 @@
 import { auth, authenticatedFetch } from "./app.js";
-import { signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
 
 const API_BASE = (window.OWL_API_BASE || 'https://us-central1-finder-owl.cloudfunctions.net/api');
 const NG_HEADERS = { 'ngrok-skip-browser-warning': 'true' };
@@ -268,17 +268,27 @@ document.getElementById('loginBtn')?.addEventListener('click', async () => {
     }
 });
 
-document.getElementById('forgotPasswordBtn')?.addEventListener('click', async () => {
+// Forgot password: a 6-digit code is emailed to a registered guard address
+// (valid for 2 minutes), and a matching code lets them choose a new password.
+// The dialog lives in password-reset.js, shared with the admin page; an
+// unregistered address gets "No such email id exists.".
+document.getElementById('forgotPasswordBtn')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
     const emailInput = document.getElementById('email');
     const email = emailInput ? emailInput.value.trim().toLowerCase() : "";
     if (!email) return window.showModal("Pls enter email id");
+    if (!isPlausibleEmail(email)) return window.showModal("Please enter a valid email id.");
+    if (!window.OwPasswordReset) return window.showModal("Password reset could not load. Refresh the page and try again.");
 
+    button.disabled = true;
     try {
-        await sendPasswordResetEmail(auth, email);
-    } catch (_) {
-        // Avoid revealing whether the address is registered as a guard.
+        await window.OwPasswordReset.start({
+            email, portal: 'guard', apiBase: API_BASE, fetch: authenticatedFetch,
+            showModal: window.showModal, returnFocus: button
+        });
+    } finally {
+        button.disabled = false;
     }
-    window.showModal("If an account is registered for that email, a password reset link will be sent.");
 });
 
 document.getElementById('activateBtn')?.addEventListener('click', async () => {

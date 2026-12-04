@@ -1,5 +1,5 @@
 import { auth, authenticatedFetch } from "./app.js";
-import { signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
 import { Filesystem, Directory, Encoding } from 'https://cdn.jsdelivr.net/npm/@capacitor/filesystem@latest/+esm';
 import { Share } from 'https://cdn.jsdelivr.net/npm/@capacitor/share@latest/+esm';
 
@@ -1833,17 +1833,27 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    document.getElementById('forgotPasswordBtn')?.addEventListener('click', async () => {
+    // Forgot password: a 6-digit code is emailed to a registered admin address
+    // (valid for 2 minutes), and a matching code lets them choose a new
+    // password. The dialog lives in password-reset.js, shared with the guard
+    // page; an unregistered address gets "No such email id exists.".
+    document.getElementById('forgotPasswordBtn')?.addEventListener('click', async (event) => {
+        const button = event.currentTarget;
         const emailInput = document.getElementById('email');
         const email = emailInput ? emailInput.value.trim().toLowerCase() : "";
         if (!email) return window.showModal("Pls enter email id");
+        if (!isPlausibleEmail(email)) return window.showModal("Please enter a valid email id.");
+        if (!window.OwPasswordReset) return window.showModal("Password reset could not load. Refresh the page and try again.");
 
+        button.disabled = true;
         try {
-            await sendPasswordResetEmail(auth, email);
-        } catch (_) {
-            // Do not reveal whether an address has an admin membership/account.
+            await window.OwPasswordReset.start({
+                email, portal: 'admin', apiBase: API_BASE_URL, fetch: authenticatedFetch,
+                showModal: window.showModal, returnFocus: button
+            });
+        } finally {
+            button.disabled = false;
         }
-        window.showModal("If an account is registered for that email, a password reset link will be sent.");
     });
 
     document.getElementById('logoutBtn')?.addEventListener('click', () => signOut(auth));

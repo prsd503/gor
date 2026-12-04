@@ -6,7 +6,7 @@ const ROOT_FILES = [
     'notice.html', 'studio.html', 'local-test.html',
     'admin-logic.js', 'api-config.js', 'api-env.js', 'app.js', 'app-check.mjs',
     'bouquet-app.js', 'bouquet-engine.js', 'delete-logic.js', 'deletedata-logic.js',
-    'gif-encoder.js', 'guard-logic.js', 'menu.js', 'update-popup.js', 'theme.css',
+    'gif-encoder.js', 'guard-logic.js', 'menu.js', 'password-reset.js', 'update-popup.js', 'theme.css',
     'animate.mp4', 'game.mp3', 'hit.wav', 'hs.wav', 'jump.wav', 'loading.svg',
     'manifest.json', 'owl.png', 'owl1.png', 'owl2.png', 'real.json', 'tapenter.mp3',
     'test.gif', 'theme.mp3'

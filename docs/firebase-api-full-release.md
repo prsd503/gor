@@ -35,7 +35,7 @@ The **API Function** uses `firebase.json`:
    - Ensure Cloud Functions, Cloud Run, Cloud Build, Artifact Registry, Cloud Firestore, and Firebase Authentication are enabled (Firebase CLI will also prompt if any Functions v2 API is missing).
 2. **Create a dedicated runtime service account (IAM & Admin -> Service Accounts)**
    - Create `owl-api-runtime` (`owl-api-runtime@finder-owl.iam.gserviceaccount.com`). The old `owl-api-readonly` account is **Datastore Viewer** only and cannot perform Firestore writes; the preflight rejects read-only account names.
-   - Grant minimum required roles: **Cloud Datastore User** (`roles/datastore.user`) for Firestore reads/writes and **Monitoring Viewer** (`roles/monitoring.viewer`) for the 80% quota guard. Do not grant Owner or Editor, and do **not** download a JSON key (Functions v2 uses ADC).
+   - Grant minimum required roles: **Cloud Datastore User** (`roles/datastore.user`) for Firestore reads/writes, **Monitoring Viewer** (`roles/monitoring.viewer`) for the 80% quota guard, and **Firebase Authentication Admin** (`roles/firebaseauth.admin`) so *Forgot password* can set the new password after the emailed code matches ([password reset guide](password-reset.md)). Do not grant Owner or Editor, and do **not** download a JSON key (Functions v2 uses ADC).
    - Ensure your deployer user can act as `owl-api-runtime@finder-owl.iam.gserviceaccount.com` (`roles/iam.serviceAccountUser` on that service account if deployment reports a permission error).
 3. **Verify Firestore membership & society data**
    - Confirm `admins` and `guards` records have verified emails (and matching `uid` if stored), are active/not disabled, and reference canonical `/societies/{societyId}` documents (or `name` / `legacyNames` / `aliases`).
@@ -51,6 +51,7 @@ The **API Function** uses `firebase.json`:
    ```
    - Generate a fresh random `JWT_SECRET` privately (`node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`) and replace the placeholder in `server/.env`. Never commit or share `server/.env`.
    - Keep `API_RELEASE_PROFILE=full`, `ENABLE_CRON=0`, `QUOTA_SOURCE=monitoring`, `QUOTA_ACTION=stop`, `API_RUNTIME_SERVICE_ACCOUNT=owl-api-runtime@finder-owl.iam.gserviceaccount.com`, and exact `ALLOWED_ORIGINS` (including `https://finder-owl.web.app` and `https://finder-owl.firebaseapp.com`).
+   - For *Forgot password* (6-digit email codes), set `SMTP_HOST`, `SMTP_USER`, `SMTP_PASS` (and optionally `SMTP_PORT`, `MAIL_FROM`) for the sending mailbox, as in the [password reset guide](password-reset.md). The preflight stops on a half-filled mailbox and warns when there is none.
    - If you previously exported `ENV_FILE` for local MacBook testing, run `unset ENV_FILE`.
 5. **Run local tests and deploy preflight**
    ```sh
