@@ -185,6 +185,8 @@ img { max-width: 100%; -webkit-user-drag: none; }
 .nav-links a:nth-child(4) { animation-delay: 0.15s; }
 .nav-links a:nth-child(5) { animation-delay: 0.2s; }
 .nav-links a.nav-active { color: var(--ow-text); background: var(--ow-surface); box-shadow: var(--ow-shadow-sm); }
+/* Contact tapped before the team's number has loaded (team-contact.js waits a moment) */
+.nav-links a[aria-busy="true"] { opacity: 0.6; cursor: progress; }
 @media (hover: hover) and (pointer: fine) { .nav-links a:not(.nav-active):hover { color: var(--ow-text); background: rgba(127, 127, 127, 0.08); } }
 .nav-links a:active { transform: scale(0.96); }
 @keyframes owNavItemIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }

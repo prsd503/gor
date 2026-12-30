@@ -21,6 +21,8 @@ const { createLocalStore } = require('../server/lib/local-store');
 const root = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+// Loaded in <head> before that script: the Contact link's team number.
+const teamContactScript = fs.readFileSync(path.join(root, 'team-contact.js'), 'utf8');
 const MINUTE = 60 * 1000;
 const silent = () => ({ log() {}, warn() {}, error() {}, info() {} });
 const delay = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms));
@@ -46,7 +48,7 @@ function defaultReply(pathname) {
     return [404, {}];
 }
 
-function openPage(t, { saved, fail = [] } = {}) {
+function openPage(t, { saved, fail = [], teamPhoneSaved } = {}) {
     // Quiet: without a signed-in user the page logs that it has no session.
     const dom = new JSDOM(html, { url: 'https://prsd503.github.io/gor/index.html', runScripts: 'outside-only', virtualConsole: new VirtualConsole() });
     const { window } = dom;
@@ -59,6 +61,9 @@ function openPage(t, { saved, fail = [] } = {}) {
         window.localStorage.setItem('savedSocietyId', saved.id);
         window.localStorage.setItem('societyLoginTime', String(Date.now()));
     }
+    if (teamPhoneSaved) {
+        window.localStorage.setItem('owl:teamPhone', JSON.stringify({ phone: teamPhoneSaved.phone, at: Date.now() - teamPhoneSaved.minutesAgo * MINUTE }));
+    }
     const calls = [];
     window.fetch = async url => {
         const parsed = new URL(url);
@@ -66,7 +71,9 @@ function openPage(t, { saved, fail = [] } = {}) {
         const [status, body] = fail.some(suffix => parsed.pathname.endsWith(suffix)) ? [503, {}] : defaultReply(parsed.pathname);
         return { ok: status >= 200 && status < 300, status, json: async () => body, text: async () => JSON.stringify(body) };
     };
-    // jsdom fires DOMContentLoaded itself, after this script has run.
+    // As the page does: team-contact.js first, then the page script. jsdom
+    // fires DOMContentLoaded itself, after both have run.
+    window.eval(teamContactScript);
     window.eval(script);
     const doc = window.document;
     const paths = () => calls.map(call => call.pathname);
@@ -87,6 +94,23 @@ test('opening the home page asks only for the team phone and the global ads', as
     await until(() => page.count('/ads/global') === 1, 'the global ads');
     await delay(30);
     assert.deepEqual(page.paths(), ['/api/config', '/api/ads/global']);
+});
+
+test('the Contact link and the global ad link both use the team phone from that one answer', async t => {
+    const page = openPage(t);
+    await until(() => page.count('/ads/global') === 1, 'the global ads');
+    assert.equal(page.count('/config'), 1, 'asked once, for both');
+    assert.equal(page.doc.querySelector('a[data-team-contact]').getAttribute('href'), 'https://wa.me/919000000000');
+    assert.ok(page.doc.getElementById('globalAdLink').href.startsWith('https://wa.me/919000000000?text='));
+});
+
+test('opened again within ten minutes, the home page asks only for the global ads', async t => {
+    const page = openPage(t, { teamPhoneSaved: { phone: '919000000000', minutesAgo: 4 } });
+    await until(() => page.count('/ads/global') === 1, 'the global ads');
+    await delay(30);
+    assert.deepEqual(page.paths(), ['/api/ads/global'], 'the team phone this device saved 4 minutes ago is used');
+    assert.equal(page.doc.querySelector('a[data-team-contact]').getAttribute('href'), 'https://wa.me/919000000000');
+    assert.ok(page.doc.getElementById('globalAdLink').href.startsWith('https://wa.me/919000000000?text='));
 });
 
 test('a society search keeps the id, and the society screen asks by id', async t => {

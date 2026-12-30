@@ -8,7 +8,6 @@ const NG_HEADERS = { 'ngrok-skip-browser-warning': 'true' };
 
 let assignedSociety = "";
 let assignedSocietyId = "";
-let teamPhone = "919033406816";
 let isMasterAdminUser = false;
 
 // --- UI & Global Helpers ---
@@ -75,36 +74,26 @@ window.downloadCSV = async function(content, filename) {
     }
 };
 
-let owlWatcherTeamPhone = "919033406816";
+// The Owl Watcher team's WhatsApp number lives in Firestore
+// (configs/owlwatcher.teamPhone). team-contact.js loads it for the menu's
+// Contact link, once per page at most; the master's phone box and the
+// ad-approval message use the same number rather than asking again.
+const FALLBACK_TEAM_PHONE = "919033406816";
+const teamContact = () => window.OwTeamContact || null;
 
-async function fetchTeamPhone() {
-    try {
-        const res = await fetch(`${API_BASE_URL}/config`, {
-            headers: { 'ngrok-skip-browser-warning': 'true' }
-        });
-        if (res.ok) {
-            const data = await res.json();
-            if (data.teamPhone) {
-                owlWatcherTeamPhone = data.teamPhone.replace(/\D/g, '');
-            }
-        }
-    } catch (err) {
-        console.error("Failed to fetch dynamic master admin phone, using fallback.", err);
-    }
+function teamPhoneNow() {
+    return teamContact() ? teamContact().phone() : FALLBACK_TEAM_PHONE;
 }
 
-async function updateContactUsWhatsAppLink() {
-    try {
-        await fetchTeamPhone();
-
-        const whatsappLinks = document.querySelectorAll('a[href*="wa.me"]');
-        whatsappLinks.forEach(link => {
-            const urlObj = new URL(link.href);
-            link.href = `https://wa.me/${owlWatcherTeamPhone}${urlObj.search}`;
-        });
-    } catch (err) {
-        console.error("Failed to fetch team phone for WhatsApp link:", err);
-    }
+// Fills the master's phone box with the stored number, and with the API's
+// answer if that arrives later and the box has not been edited meanwhile.
+function showTeamPhone(input) {
+    if (!input) return;
+    const shown = teamPhoneNow();
+    input.value = shown;
+    teamContact()?.ready.then(phone => {
+        if (input.value === shown) input.value = phone;
+    });
 }
 
 // --- Cards open on demand ---------------------------------------------------
@@ -193,8 +182,6 @@ document.querySelectorAll('[data-section] .section-toggle').forEach(toggle => {
 window.OwAdminSections = { openSection, isSectionOpen, loadSection, societyChanged, closeAllSections };
 
 window.addEventListener("DOMContentLoaded", async () => {
-    await updateContactUsWhatsAppLink();
-
     document.getElementById("logoutBtn")?.addEventListener("click", () => {
         localStorage.removeItem("adminLoggedIn");
         localStorage.removeItem("isAdminMaster");
@@ -1617,16 +1604,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('masterSavePhoneBtn')?.addEventListener('click', async () => {
         const newPhone = document.getElementById('masterPhoneInput').value.trim();
-        if (!newPhone) return window.showModal("Please enter a valid phone number.");
+        // The Contact link opens wa.me/<number>, which needs the country code
+        // (a 10-digit number is taken as Indian, +91).
+        if (!newPhone || (teamContact() && !teamContact().normalisePhone(newPhone))) {
+            return window.showModal("Please enter the team's WhatsApp number with its country code, for example 91 98765 43210.");
+        }
         
         try {
-            await authenticatedFetch(`${API_BASE_URL}/config`, {
+            const res = await authenticatedFetch(`${API_BASE_URL}/config`, {
                 method: 'POST',
                 body: JSON.stringify({ teamPhone: newPhone })
             });
-
-            teamPhone = newPhone;
-            window.showModal(`Team WhatsApp phone updated and saved to database: ${teamPhone}`);
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                window.showModal(`The team phone was not saved. ${data.error || `The server answered ${res.status}.`}`);
+                return;
+            }
+            // The Contact link (on this page and, through this device's saved
+            // copy, on the next pages opened) switches to the new number at once.
+            teamContact()?.set(newPhone);
+            window.showModal(`Team WhatsApp phone updated and saved to database: ${newPhone}`);
         } catch (err) {
             console.error("Error saving team phone:", err);
             window.showModal("Failed to save phone number.");
@@ -1745,7 +1742,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (masterPanel) {
                             masterPanel.style.display = 'block';
                             document.getElementById('masterSocietyInput').value = assignedSociety;
-                            document.getElementById('masterPhoneInput').value = teamPhone;
+                            showTeamPhone(document.getElementById('masterPhoneInput'));
                         }
 
                         // Display the Spin Count Analytics Section specifically for MasterAdmin
@@ -2044,7 +2041,7 @@ document.addEventListener('DOMContentLoaded', () => {
             body: JSON.stringify({ societyApproved: true })
         });
         window.showModal("Ad Approved!");
-        window.open(`https://wa.me/${teamPhone}?text=Admin of ${assignedSociety} approved Ad: ${adKey}`);
+        window.open(`https://wa.me/${teamPhoneNow()}?text=${encodeURIComponent(`Admin of ${assignedSociety} approved Ad: ${adKey}`)}`);
     });
 
     document.getElementById('exportBtn')?.addEventListener('click', async () => {

@@ -475,7 +475,7 @@ register itself (40 documents), which is the data the page displays.
 
 | § | Change | Where |
 | --- | --- | --- |
-| 1 | Empty-body `/auth/token` calls are skipped when there is no Firebase session (`index.html`, `facility.html`, `notice.html`); `/config` is read once per load; the ads and active-guard "other casing" retries are gone; a facility load reuses one header build; the admin save asks for the flat instead of the whole society; `entry.html` no longer needs a society read per keystroke. | client pages |
+| 1 | Empty-body `/auth/token` calls are skipped when there is no Firebase session (`index.html`, `facility.html`, `notice.html`); `/config` is read once per load (since `team-contact.js`, not at all within ten minutes of the device's last answer); the ads and active-guard "other casing" retries are gone; a facility load reuses one header build; the admin save asks for the flat instead of the whole society; `entry.html` no longer needs a society read per keystroke. | client pages |
 | 2 | The per-collection read cache is the default for ordinary reads; `{fresh:true}` now survives only on writes-of-read-data paths (delete/replace guards, the migration scan). Membership reads use a 5 s TTL instead of bypassing the cache. | `lib/db-layer.js`, `lib/authorization.js` |
 | 3 | `POST /api/vehicles` no longer reads the whole society inside the transaction: the flat's own documents answer uniqueness/allowance, and the society-wide cap is an aggregate `count()` once the society is migrated. The dispatch registration lock is written only when a vehicle is created. | `server/index.js` |
 | 4 | `readSocietyScoped()` runs the canonical `societyId` query, then the legacy name queries **only until the society is migrated**; `societyFlags/{societyId}` records that, set by the one-off migration. `getSocietyDocument()` reads the society-keyed document first and stops. | `server/index.js` |
@@ -659,7 +659,8 @@ settings. Opened again within the minute it costs nothing, as before.
 
 What waits longer than before: a brand-new ads document added outside the API
 can take up to 10 minutes to appear, and a team phone change up to 10 minutes
-on a second server. A notice or guard change through the portals shows at once
+on a second server, plus up to 10 minutes on a device that already has the old
+number (`team-contact.js`). A notice or guard change through the portals shows at once
 on the server that saved it, and within a minute elsewhere.
 
 Tests: `tests/home-page-reads.test.js` (the page's requests in a DOM, and the
