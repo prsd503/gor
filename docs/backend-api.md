@@ -276,7 +276,9 @@ GET /api/vehicles?societyId=<id>&vehicleNumber=<plate>
 ```
 
 - Opening the page asks only for `/config` and `/ads/global` (the screen for a
-  saved session skips `/ads/global`).
+  saved session skips `/ads/global`). `/config` is asked by `team-contact.js`,
+  and not at all within ten minutes of this device's last answer (see
+  [Team WhatsApp number](#team-whatsapp-number-contact-link)).
 - The page keeps the `id` that `/societies/verify` returns (`savedSocietyId`;
   the name stays in `savedSocietyName`) and names the society by it in every
   later request, so each one reads that one document. `facility.html` reads the
@@ -302,7 +304,7 @@ How fresh each answer is (all on top of the browser's own cache, where set):
 
 | Answer | Server keeps it | Browser keeps it |
 | --- | --- | --- |
-| Team phone (`/config`) | 10 min; the master portal's change shows at once on the server that saved it | 60 s |
+| Team phone (`/config`) | 10 min; the master portal's change shows at once on the server that saved it | 60 s; `team-contact.js` also reuses the device's last answer for 10 min (the device that saved a change switches at once) |
 | Search-screen ads (`/ads/global`, edited only in the console) | 5 min | 5 min |
 | App version policy (`/app-version`) | 10 min | 10 min |
 | Society, guard on duty, a society's notice and ads document | 1 min; the API's own writes show at once | not cached (ads: 5 min) |
@@ -311,6 +313,45 @@ How fresh each answer is (all on top of the browser's own cache, where set):
 
 "The API's own writes show at once" holds on the server that made the write;
 with a second server running, that one catches up within the times above.
+
+## Team WhatsApp number (Contact link)
+
+```
+GET  /api/config     anyone        → { teamPhone }   (Firestore configs/owlwatcher.teamPhone)
+POST /api/config     master only   { teamPhone } → { success: true }
+```
+
+The menu's **Contact** link on `index.html`, `admin.html`, `guard.html`,
+`notice.html` and `studio.html` carries `data-team-contact`, and each of those
+pages loads `team-contact.js` after `api-config.js`. That script:
+
+- points the link at `https://wa.me/<teamPhone>` as digits with the country code
+  (`+91 75671 84961` → `917567184961`; a 10-digit number gets `91`, a leading
+  `0` or `00` is dropped). A value WhatsApp cannot use (under 10 or over 15
+  digits) is ignored, and any `?text=` on the link is kept;
+- saves the last answer in `localStorage` (`owl:teamPhone`, with its time) and
+  shows it as soon as a page opens. Within ten minutes of that answer it does
+  not ask at all; otherwise it asks `/config` once;
+- shares that answer through `window.OwTeamContact`. `index.html` (the ad links)
+  and `admin-logic.js` (the master's *Team WhatsApp phone* box, the ad-approval
+  message) use it rather than asking again, so a page makes at most one
+  `/config` request;
+- makes a tap that comes before the device's very first answer wait for it (up
+  to four seconds, `aria-busy` on the link meanwhile), then follows the link.
+  Opening it in a new tab (Ctrl/⌘-click) is left to the browser;
+- keeps the built-in `919033406816` in the markup, used only when the API has
+  never answered on that device and does not answer now (offline or stopped).
+
+Saving in the master's box first checks that the number is usable on WhatsApp,
+reports a refused save with the server's reason, and on success switches the
+Contact link and the device's saved copy to the new number at once. Other
+devices follow within the times in the table above.
+
+`studio.html` used to read a Firestore document `settings/contact` itself with a
+placeholder Firebase configuration, which never worked; that code and the two
+Firebase SDK scripts it loaded are gone. The `settings/contact` rule in
+`firestore.rules` is unchanged. The bouquet, contest and deletion pages already
+read `/config` themselves and are unchanged.
 
 ## Resident vehicle entry (entry.html)
 

@@ -37,6 +37,27 @@ The server lives in `server/` and is deployed separately from the static fronten
 
 Run `npm ci`, `npm test`, and `npm run check` to validate the shared web app.
 
+## Contact link
+
+**Contact** in the menu (home, admin, guard, notice board and GIF studio pages)
+opens a WhatsApp chat with the number in Firestore `configs/owlwatcher.teamPhone`,
+which the API serves publicly at `GET /api/config`. To change it, edit that field
+in the Firebase console, or use the master login's *Team WhatsApp phone* box. Store
+the full international number (`917567184961`, or `+91 75671 84961`); a 10-digit
+number is taken as Indian and gets `91`.
+
+`team-contact.js` sets the link. Each device keeps the last number it got and
+uses it straight away; it asks the API at most once every ten minutes, and the
+home and admin pages reuse that same answer. A tap before a device has ever had
+an answer waits for it (up to four seconds). The built-in `919033406816` is used
+only when the API has never answered on that device and does not answer now.
+
+A change made in the Firebase console can take up to about 20 minutes to reach
+every visitor (the API keeps the document for 10 minutes, each device for 10).
+A change saved from the master login shows at once on that device. The Android
+app carries its own copy of these pages, so it needs a rebuild to pick up this
+code (not to pick up a new number).
+
 ## E-Bouquet
 
 `bouquet.html` — reachable from the button under Owl Jump on the home page — lets a
@@ -113,8 +134,9 @@ Buying a code is a WhatsApp chat with the team. The page reads the number from
 Firestore (`configs/owlwatcher.teamPhone`, served publicly by `GET /api/config`)
 so the team can change it without a redeploy; until that answer arrives, or if
 the request fails, the link falls back to the built-in
-`wa.me/919033406816` used by the site's Contact links. The bouquet itself is
-never routed through WhatsApp.
+`wa.me/919033406816`. The menu's Contact links use the same Firestore number
+(see [Contact link](#contact-link)). The bouquet itself is never routed through
+WhatsApp.
 
 The page offers two plain actions once the GIF is ready — **Download GIF** saves the file
 to the device, and **Share GIF** hands it to the OS share sheet (`navigator.share` with
